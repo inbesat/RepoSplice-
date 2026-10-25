@@ -1,0 +1,6 @@
+{
+  "corpus": "packages/core/test-fixtures/integration",
+  "output_dir": "packages/cli/test-fixtures/sessions/out",
+  "parallel": 2,
+  "timeout_ms": 600000
+}

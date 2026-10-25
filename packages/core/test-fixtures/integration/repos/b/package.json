@@ -1,0 +1,11 @@
+{
+  "name": "fixture-b",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Fixture B of the integration corpus (P-254): the fork that pins a conflicting lodash and a GPL license.",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "left-pad": "^1.3.0",
+    "lodash": "^3.10.1"
+  }
+}

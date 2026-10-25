@@ -1,0 +1,21 @@
+{
+  "repo": "b",
+  "note": "Commits are listed NEWEST FIRST, because that is the order `git log` reports and the verify spec compares the two lists directly. Each file appears in exactly one commit, so the union of `files` is the repo tree. This file itself is never committed during a replay.",
+  "commits": [
+    {
+      "message": "test: pin the nested marker",
+      "author": { "name": "Cara Coder", "email": "cara@example.invalid" },
+      "files": ["src/deep/nested/marker.js"]
+    },
+    {
+      "message": "feat: add the beta entry point",
+      "author": { "name": "Bo Builder", "email": "bo@example.invalid" },
+      "files": ["src/main.js", "src/util.js"]
+    },
+    {
+      "message": "chore: initial fixture layout",
+      "author": { "name": "Ada Author", "email": "ada@example.invalid" },
+      "files": ["LICENSE", "README.md", "package.json", "bun.lock"]
+    }
+  ]
+}

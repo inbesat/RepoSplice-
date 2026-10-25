@@ -1,0 +1,11 @@
+{
+  "name": "fixture-a",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixture A of the integration corpus (P-254): the upstream side of the A/B merge.",
+  "license": "MIT",
+  "dependencies": {
+    "left-pad": "^1.3.0",
+    "lodash": "^4.17.21"
+  }
+}

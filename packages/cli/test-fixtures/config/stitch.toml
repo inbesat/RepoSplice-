@@ -1,0 +1,29 @@
+# P-254 — a project `stitch.toml` for the CLI config tests.
+#
+# Only sections whose schema this repo defines are set (P-253 read the schema
+# itself): `github.authType` is `pat` | `app`, `sandbox.backend` is `docker` |
+# `github-actions`, and `paths.cacheDir` / `paths.worktreeDir` are the two
+# non-empty path strings the loader overlays onto `defaultConfig`.
+
+[github]
+authType = "pat"
+
+[sandbox]
+backend = "docker"
+
+[sandbox.limits]
+memory = "1g"
+cpu = "0.5"
+timeout = 120
+
+[paths]
+cacheDir = ".repo-stitcher/cache"
+worktreeDir = ".repo-stitcher/worktrees"
+
+# The three policy lists are SPDX identifiers, not categories: a licence id in
+# `allow` is never asked about, one in `deny` fails the merge outright, and one
+# in `warn` is reported but does not block.
+[licensePolicy]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause"]
+warn = ["MPL-2.0"]
+deny = ["GPL-3.0-only", "AGPL-3.0-only"]

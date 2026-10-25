@@ -1,0 +1,5 @@
+# P-254 — the integration corpus is content-addressed: `integration/checksums.json`
+# records the sha256 of every fixture file, so git must never convert a line
+# ending on checkout. Without this, a Windows checkout would hand a hashed
+# fixture CRLF bytes and every downstream verification would drift.
+* -text

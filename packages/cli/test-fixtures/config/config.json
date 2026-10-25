@@ -1,0 +1,10 @@
+{
+  "providers": {
+    "openrouter": {
+      "apiKey": "SET_ME"
+    },
+    "anthropic": {
+      "apiKey": "SET_ME"
+    }
+  }
+}

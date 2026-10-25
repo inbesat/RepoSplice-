@@ -1,0 +1,16 @@
+{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "fixture-b",
+      "dependencies": {
+        "left-pad": "^1.3.0",
+        "lodash": "^3.10.1"
+      }
+    }
+  },
+  "packages": {
+    "left-pad": ["left-pad@1.3.0", "", {}, ""],
+    "lodash": ["lodash@3.10.1", "", {}, ""]
+  }
+}

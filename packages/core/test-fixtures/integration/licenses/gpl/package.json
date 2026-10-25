@@ -1,0 +1,9 @@
+{
+  "name": "lic-gpl-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "gpl-lib": "^2.0.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "lic-unknown-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "mystery-lib": "^0.1.0"
+  }
+}

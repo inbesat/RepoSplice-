@@ -1,0 +1,143 @@
+{
+  "generatedAt": "2026-10-24T00:00:00.000Z",
+  "algorithm": "sha256",
+  "entries": [
+    {
+      "path": "licenses/bsd2/licenses.json",
+      "sha256": "26882346e336ba2451b3a32e3471c548f41a9f8a697ae023e7756dfea1a2ad54",
+      "sizeBytes": 32
+    },
+    {
+      "path": "licenses/bsd2/package.json",
+      "sha256": "de135e3e2ec8ff3c83d7086116043254f661b07ee37456b3a7fed98f9cb0258b",
+      "sizeBytes": 152
+    },
+    {
+      "path": "licenses/dual/licenses.json",
+      "sha256": "1e646141a2137cb5ec3cd2878fc67850cbed4b9b05d3d71f401048c29b3cce48",
+      "sizeBytes": 38
+    },
+    {
+      "path": "licenses/dual/package.json",
+      "sha256": "10729aaa87c7b98e5265fc10116fa766671a371bf808fbd198164d63e032de5b",
+      "sizeBytes": 172
+    },
+    {
+      "path": "licenses/gpl/licenses.json",
+      "sha256": "8440d789568d318f848f3806094f89cf9a324ead5593a596a8b9cbbbb3af7c7d",
+      "sizeBytes": 32
+    },
+    {
+      "path": "licenses/gpl/package.json",
+      "sha256": "b006ae4dbc00ce6bf249b395c1d5f1e34037836cb42c43e74f6a00b9767d6c9c",
+      "sizeBytes": 151
+    },
+    {
+      "path": "licenses/mit/licenses.json",
+      "sha256": "a21eda8dd6457ae52ac76afa7d043b6f36de1061cc2e442680b87f6944187b56",
+      "sizeBytes": 22
+    },
+    {
+      "path": "licenses/mit/package.json",
+      "sha256": "651afe89ceb2e64b7a8872d7a430ac0856cc550a99540797351bf53a87186d0a",
+      "sizeBytes": 143
+    },
+    {
+      "path": "licenses/unknown/licenses.json",
+      "sha256": "f9502336c85568ceb60b81275b2286869f93d2ec6b082629e57d587289f187f2",
+      "sizeBytes": 31
+    },
+    {
+      "path": "licenses/unknown/package.json",
+      "sha256": "cbe755b74228259c5cd429ac832423efa10a8832bfdc02c8270e879b799385c5",
+      "sizeBytes": 130
+    },
+    {
+      "path": "repos/a/fixtures/history.json",
+      "sha256": "46604270a25f0c2023554225f46ee53d69685a924a576d9ef9123025ff78a0e2",
+      "sizeBytes": 895
+    },
+    {
+      "path": "repos/a/LICENSE",
+      "sha256": "76ddb6ea71d2be1052a584b102e235a12330f2e550ae7d7db77677c902f9f993",
+      "sizeBytes": 1076
+    },
+    {
+      "path": "repos/a/package-lock.json",
+      "sha256": "7744fb9c00bdc34adb223f9528ed681d087220427dd3bc85303213e4cf3e1678",
+      "sizeBytes": 577
+    },
+    {
+      "path": "repos/a/package.json",
+      "sha256": "1a985e3161c2001101b702c609b13f59cf7c4a9a160642f5b3a0aa74373ba4c3",
+      "sizeBytes": 264
+    },
+    {
+      "path": "repos/a/README.md",
+      "sha256": "7d262a34a6ecb4b4f4f46d73933e207a6b1892ae149e1abc3ff9d2ab1b0d2cec",
+      "sizeBytes": 384
+    },
+    {
+      "path": "repos/a/src/deep/nested/marker.js",
+      "sha256": "614065958ed10aa565a068be1279993d14a341c00445b0b3a1165800f718ea33",
+      "sizeBytes": 179
+    },
+    {
+      "path": "repos/a/src/index.js",
+      "sha256": "4b7b4d4b91b1c5a12ccd8b528b21e560e7bc6ef920135494bcfc76b13d57ce34",
+      "sizeBytes": 38
+    },
+    {
+      "path": "repos/a/src/util.js",
+      "sha256": "2b229050236aac863c0f2e8807800df8ba9492fe1754f971a8bac69b87fe7c94",
+      "sizeBytes": 208
+    },
+    {
+      "path": "repos/b/bun.lock",
+      "sha256": "e92cbf269cf00de2728233011f774ae823428a60efd78f46354d04320ed343fa",
+      "sizeBytes": 296
+    },
+    {
+      "path": "repos/b/fixtures/history.json",
+      "sha256": "f8908be8ba7fca0fb8dc49e7822bd9d98395bd5b1121b9d985a04fbe49a0ac43",
+      "sizeBytes": 885
+    },
+    {
+      "path": "repos/b/LICENSE",
+      "sha256": "cf43fb40b33ab43062ade75b6f35c9ad5fc441d51ad05717b922bbdba89600d5",
+      "sizeBytes": 343
+    },
+    {
+      "path": "repos/b/package.json",
+      "sha256": "c2ba5d55557e295fcea95403739c7260b3f019578b9868e3712826808ef82223",
+      "sizeBytes": 295
+    },
+    {
+      "path": "repos/b/README.md",
+      "sha256": "82eb3556e88bc0d9aeecd92bc408c0f49b56256c0fec33f3d05a748e9bf31d59",
+      "sizeBytes": 507
+    },
+    {
+      "path": "repos/b/src/deep/nested/marker.js",
+      "sha256": "fa69be4104bfddf2effa8aed5356683b9a76813e2e799283ab5f81e8eb0b4f59",
+      "sizeBytes": 153
+    },
+    {
+      "path": "repos/b/src/main.js",
+      "sha256": "3c294dad2bffc93fa2d9a87d329a84ea333d4ecb2fcd09751bb687647b251f54",
+      "sizeBytes": 66
+    },
+    {
+      "path": "repos/b/src/util.js",
+      "sha256": "e4e1daa453037898e40736063d64cf1ae5def5bde159d837c7c66d80d8dcd03e",
+      "sizeBytes": 158
+    },
+    {
+      "path": "version.txt",
+      "sha256": "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03",
+      "sizeBytes": 6
+    }
+  ],
+  "manifestSha256": "0c326182c70bc0ca0d56e11f0b65035b329aa03fec9ddf7b65e0fa3e39df7308",
+  "ignore": ["checksums.json"]
+}
