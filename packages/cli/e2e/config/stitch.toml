@@ -1,0 +1,31 @@
+# P-255 — the stub project config the CLI end-to-end suite copies in.
+#
+# It exists so a run never reaches the network and never needs a Docker daemon:
+# the harness passes the global `--offline` flag (which skips provider
+# validation), and no command in the exercised flow starts a sandbox. The
+# section is still written out so the resolved config the tests inspect is
+# complete and schema-typed.
+#
+# `[github]` is deliberately ABSENT. `authType` defaults to `pat`, which
+# requires a token, so `stitch status` reports exactly that one config problem
+# without failing the command (asserted in `cli.spec.ts`) — a committed fixture
+# never carries a credential.
+[paths]
+cacheDir = ".repo-stitcher/cache"
+worktreeDir = ".repo-stitcher/worktrees"
+
+[sandbox]
+backend = "docker"
+
+[sandbox.limits]
+memory = "1g"
+cpu = "0.5"
+timeout = 120
+
+# The fixture corpus ships a GPL-3.0-only repo on purpose (P-254): under this
+# policy it is a hard deny, which is what the license-hard-deny exit code (20)
+# is about once a scan has installed rows to judge (P-121/P-122).
+[licensePolicy]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause"]
+warn = ["MPL-2.0"]
+deny = ["GPL-3.0-only", "AGPL-3.0-only"]

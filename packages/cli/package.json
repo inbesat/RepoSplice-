@@ -8,7 +8,7 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "bin": {
-    "stitch": "./src/index.ts"
+    "stitch": "./dist/index.js"
   },
   "exports": {
     ".": {
@@ -22,9 +22,10 @@
     "README.md"
   ],
   "scripts": {
-    "build": "echo \"build: deferred to P-062 (tsup)\" && exit 0",
-    "dev": "echo \"dev: deferred to P-062 (tsup --watch) + P-189 (commander)\" && exit 0",
+    "build": "bun build src/index.ts --target=bun --outdir=dist --packages=external --banner \"#!/usr/bin/env bun\"",
+    "dev": "bun --watch src/index.ts",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit",

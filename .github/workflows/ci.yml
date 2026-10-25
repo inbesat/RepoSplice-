@@ -51,6 +51,18 @@ jobs:
       - run: bunx playwright install --with-deps chromium
       - run: bun run --filter @repo-stitcher/web test:e2e
 
+  cli-e2e:
+    name: CLI E2E (built binary)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v1
+      - run: bun install --frozen-lockfile
+      # The harness builds the binary itself (packages/cli/e2e/helpers.ts), so
+      # this job needs no separate build step: `test:e2e` runs the real build,
+      # then drives the built binary.
+      - run: bun run --filter @repo-stitcher/cli test:e2e
+
   perf:
     name: Web Perf (budgets)
     runs-on: ubuntu-latest

@@ -23,7 +23,7 @@
 // templates use (ADR-076).
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,7 +81,11 @@ async function exists(path: string): Promise<boolean> {
 
 /** Where the shipped templates live, next to this module at runtime. */
 function defaultTemplatesDir(): string {
-  return fileURLToPath(new URL('../templates/', import.meta.url));
+  const beside = fileURLToPath(new URL('../templates/', import.meta.url));
+  if (existsSync(beside)) return beside;
+  // A bundled binary collapses the entry to <pkg>/dist/index.js, one level
+  // above src/, so the shipped assets still resolve from the source tree.
+  return fileURLToPath(new URL('../src/templates/', import.meta.url));
 }
 
 /** The store key a validated provider key is written to. */

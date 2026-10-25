@@ -1,0 +1,7 @@
+# P-255 — a deliberately INVALID project config.
+#
+# `sandbox.backend` is an enum of "docker" | "github-actions", so a config that
+# says anything else must be refused by the loader rather than guessed at. The
+# suite copies this over `stitch.toml` and asserts the CLI's answer.
+[sandbox]
+backend = "vibes"
