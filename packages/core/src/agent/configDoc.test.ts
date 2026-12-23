@@ -152,21 +152,33 @@ describe('serializeConfig', () => {
     expect(yamlErr.code === 'DEPS_PARSE_ERROR' && yamlErr.file).toBe('<yaml>');
   });
 
-  it('rewrites known env keys in place, preserves the rest, and appends new keys', () => {
+  it('rewrites env keys, removes deleted keys, preserves comments and appends new keys', () => {
     const out = serializeConfig(
       'env',
       { A: '99', C: '3' },
       '# header\nA=1\nB=2\n;note\n'
     )._unsafeUnwrap();
-    expect(out).toBe('# header\nA=99\nB=2\n;note\n\nC=3\n');
+    expect(out).toBe('# header\nA=99\n;note\n\nC=3\n');
   });
 
   it('preserves a line with an empty key and collapses trailing blank lines', () => {
-    expect(serializeConfig('ini', { A: '2' }, '=x\nA=1\n')._unsafeUnwrap()).toBe('=x\nA=2\n');
+    expect(serializeConfig('env', { A: '2' }, '=x\nA=1\n')._unsafeUnwrap()).toBe('=x\nA=2\n');
   });
 
   it('appends every key when the original document is empty', () => {
-    expect(serializeConfig('ini', { A: '1' }, '')._unsafeUnwrap()).toBe('\nA=1\n');
+    expect(serializeConfig('env', { A: '1' }, '')._unsafeUnwrap()).toBe('\nA=1\n');
+  });
+
+  it('edits one INI section without overwriting another section with the same key', () => {
+    const text = '[one]\nmode=dev\n[two]\nmode=prod\n';
+    const doc = parseConfig('a.ini', 'ini', text)._unsafeUnwrap();
+    expect(doc).toEqual({ one: { mode: 'dev' }, two: { mode: 'prod' } });
+    const edited = setAtPath(doc, ['one', 'mode'], 'test');
+    const written = serializeConfig('ini', edited, text)._unsafeUnwrap();
+    expect(parseConfig('a.ini', 'ini', written)._unsafeUnwrap()).toEqual({
+      one: { mode: 'test' },
+      two: { mode: 'prod' },
+    });
   });
 });
 

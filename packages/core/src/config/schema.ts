@@ -153,6 +153,10 @@ export const AgentConfigSchema = z.object({
   maxIterations: z.number().int().positive().default(20),
   maxTokens: z.number().int().nonnegative().default(0),
   maxCostUsd: z.number().nonnegative().default(0),
+  /** Which provider serves a feature request. Unset picks the first one with a key. */
+  provider: z.enum(['anthropic', 'openrouter', 'openai', 'ollama']).optional(),
+  /** The model for feature requests. Unset uses the provider's own default. */
+  model: z.string().min(1).optional(),
 });
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 

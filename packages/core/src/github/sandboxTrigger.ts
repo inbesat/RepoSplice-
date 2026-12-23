@@ -129,6 +129,8 @@ export interface MonitorSandboxOpts {
   jobId: string;
   /** Branch scope for the run search (passed to P-095). */
   branch?: string;
+  /** Unique run name embedded by the dispatched workflow. */
+  runName?: string;
 }
 
 /**
@@ -451,6 +453,9 @@ export async function monitorSandboxRun(
   if (opts.branch !== undefined && !isNonBlankString(opts.branch)) {
     return invalid('branch', `${op}: branch must not be blank`);
   }
+  if (opts.runName !== undefined && !isNonBlankString(opts.runName)) {
+    return invalid('runName', `${op}: runName must not be blank`);
+  }
 
   const found = await findRunsForSha(checked.value, owner, repo, sha, {
     ...(opts.branch !== undefined ? { branch: opts.branch } : {}),
@@ -460,10 +465,20 @@ export async function monitorSandboxRun(
     return err({
       code: 'GITHUB_API_ERROR',
       status: 0,
-      message: `${op}: no workflow runs found for sha ${sha} (dispatch may still be queued)`,
+      message: `${op}: no workflow runs found for sha ${sha}`,
     });
   }
-  const candidate = found.value[0];
+  const candidates = opts.runName
+    ? found.value.filter(run => run.runName === opts.runName)
+    : found.value;
+  if (candidates.length === 0) {
+    return err({
+      code: 'GITHUB_API_ERROR',
+      status: 0,
+      message: `${op}: no workflow run found for sha ${sha} and requested job`,
+    });
+  }
+  const candidate = candidates[0];
   // Defensive only (non-empty dense arrays always carry [0]; the
   // no-throw rule needs the guard under noUncheckedIndexedAccess).
   if (candidate === undefined) {
@@ -473,11 +488,9 @@ export async function monitorSandboxRun(
   if (opts.branch !== undefined) {
     jobRef.ref = opts.branch;
   }
-  // Defensive only (the list is already sha-filtered, so correlation
-  // cannot miss — the no-throw rule needs the guard).
-  // Defensive only (the list is already sha-filtered, so correlation
-  // cannot miss — the no-throw rule needs the guard).
-  if (correlateRunToJob(candidate, [jobRef]) !== opts.jobId) {
+  // Without a run name, retain the legacy correlation for callers that do not
+  // dispatch a uniquely named workflow.
+  if (opts.runName === undefined && correlateRunToJob(candidate, [jobRef]) !== opts.jobId) {
     return err(internalError(op, `run ${candidate.runId} did not correlate to job ${opts.jobId}`));
   }
 

@@ -79,8 +79,8 @@ def test_entry_discoverable() -> None:
 
     installation = entry["installation"]
     assert ENTRY_NAME in installation["stdio"], installation
-    assert installation["stdio"].endswith("mcp server"), installation
-    assert installation["http"].endswith("mcp server --http"), installation
+    assert installation["stdio"].endswith("packages/mcp/src/index.ts"), installation
+    assert installation["http"].endswith("packages/mcp/src/index.ts --http"), installation
 
     # The entry is generated, not published: a fabricated status is the failure
     # this id exists to catch (ADR-173).

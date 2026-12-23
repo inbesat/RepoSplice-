@@ -1,4 +1,5 @@
-import { sep, normalize, isAbsolute, relative } from 'node:path';
+import { sep, normalize, isAbsolute, relative, resolve } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
 import { ok, err, type Result } from 'neverthrow';
 import type { StitchError } from '../result/index.js';
 
@@ -87,6 +88,51 @@ export function resolveWithin(root: string, p: string): Result<string, StitchErr
     field: 'path',
     message: `path "${p}" escapes root "${root}" (resolved to "${normalizedCandidate}")`,
   });
+}
+
+/**
+ * Filesystem counterpart to the lexical check. Trust the configured root's
+ * real location, but refuse links/junctions below it, including the leaf.
+ * Missing write targets are allowed only after checking every existing ancestor.
+ * This is a preflight, not protection against concurrent hostile filesystem swaps.
+ */
+export async function resolveFilesystemWithin(
+  root: string,
+  p: string
+): Promise<Result<string, StitchError>> {
+  const lexical = resolveWithin(root, p);
+  if (lexical.isErr()) return err(lexical.error);
+  try {
+    const realRoot = await realpath(root);
+    const parts = relative(resolve(root), resolve(lexical.value)).split(sep).filter(Boolean);
+    let current = realRoot;
+    for (let i = 0; i < parts.length; i++) {
+      const candidate = resolve(current, parts[i]!);
+      try {
+        const entry = await lstat(candidate);
+        if (entry.isSymbolicLink()) {
+          return err({
+            code: 'CONFIG_ERROR',
+            field: 'path',
+            message: `path "${p}" traverses a symbolic link or junction`,
+          });
+        }
+        const actual = await realpath(candidate);
+        const contained = resolveWithin(realRoot, actual);
+        if (contained.isErr()) return err(contained.error);
+        current = actual;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+          return ok(resolve(current, ...parts.slice(i)));
+        }
+        throw cause;
+      }
+    }
+    return ok(current);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return err({ code: 'INTERNAL', message: `filesystem path check failed: ${detail}` });
+  }
 }
 
 /**

@@ -23,7 +23,7 @@ jobs:
         run: bun install --frozen-lockfile
       - name: run the eval subset
         run: >-
-          bun run --cwd packages/cli eval run eval/corpus
+          bun packages/cli/src/index.ts eval run eval/corpus
           --subset representative
           --output-dir eval/results/pr-${{ github.run_id }}
       - name: gate against the baseline
@@ -31,7 +31,7 @@ jobs:
           BASELINE: ${{ vars.EVAL_BASELINE }}
         run: |
           BASELINE_PATH="${BASELINE:-eval/results/baseline-dryrun-20261021.json}"
-          bun run --cwd packages/cli eval gate \
+          bun packages/cli/src/index.ts eval gate \
             --current "eval/results/pr-${{ github.run_id }}" \
             --baseline "$BASELINE_PATH"
       - name: summary
@@ -52,7 +52,7 @@ jobs:
             echo ""
             echo "### Per-ecosystem breakdown"
             echo ""
-            bun run --cwd packages/cli eval report \
+            bun packages/cli/src/index.ts eval report \
               --result-dir "eval/results/pr-${{ github.run_id }}" \
               --out eval/report/ecosystem_breakdown.json || echo "_the breakdown needs the run results_"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -9,7 +9,9 @@
 // and the OpenAPI document, and the missing REST surface is recorded as such
 // rather than faked with an invented endpoint.
 
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Elysia } from 'elysia';
@@ -25,6 +27,7 @@ import {
 } from '@repo-stitcher/core';
 import { createApiValidationPlugin, renderApiDocsPage } from './openapi.serve.js';
 import { createApp } from '../server/app.js';
+import { openStore } from '../config.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..', '..', '..');
@@ -56,6 +59,71 @@ function routeIdFor(method: string, path: string): string {
 }
 
 describe('CLI↔Web contract conformance (P-252)', () => {
+  it('serves only the selected committed source snapshot to the local dashboard', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'stitch-contract-'));
+    try {
+      const repository = join(cwd, 'source');
+      mkdirSync(repository);
+      const git = (...args: string[]) => execFileSync('git', ['-C', repository, ...args]);
+      git('init', '-q');
+      writeFileSync(join(repository, 'first.js'), 'export const first = 1;\n');
+      git('add', '--', 'first.js');
+      git(
+        '-c',
+        'user.name=Source Test',
+        '-c',
+        'user.email=test@example.test',
+        'commit',
+        '-qm',
+        'first'
+      );
+
+      const store = openStore(join(cwd, 'state'));
+      expect(store.isOk()).toBe(true);
+      if (store.isErr()) return;
+      const app = createApp({
+        browserWorkspace: {
+          globals: { cwd, offline: true, verbose: false, yes: false, color: false },
+          store: store.value,
+        },
+      });
+      const source = await app.handle(
+        request('/api/repos/local', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: repository }),
+        })
+      );
+      expect(source.status).toBe(200);
+      const row = (await source.json()) as { id: string };
+      expect(validateApiResponse('repos.local', row).isOk()).toBe(true);
+      writeFileSync(join(repository, 'later.js'), 'export const later = 2;\n');
+      git('add', '--', 'later.js');
+      git(
+        '-c',
+        'user.name=Source Test',
+        '-c',
+        'user.email=test@example.test',
+        'commit',
+        '-qm',
+        'later'
+      );
+
+      const tree = await app.handle(request(`/api/repos/${row.id}/tree?dir=`));
+      const body: unknown = await tree.json();
+      expect(validateApiResponse('repos.tree', body).isOk()).toBe(true);
+      expect(body).toEqual({
+        entries: [expect.objectContaining({ path: 'first.js', type: 'file' })],
+      });
+      const forbidden = await app.handle(
+        request('/api/repos/sources', { headers: { origin: 'https://example.test' } })
+      );
+      expect(forbidden.status).toBe(403);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('health conforms', async () => {
     const app = createApp();
     const response = await app.handle(request('/health'));
@@ -130,9 +198,11 @@ describe('CLI↔Web contract conformance (P-252)', () => {
     const proposal = { selectionA: ['src/a.ts'], selectionB: ['src/b.ts'] };
     const accepted = validateApiRequest('merge.run', proposal);
     expect(accepted.isOk()).toBe(true);
-    expect(validateApiResponse('merge.run', { files: 2, deps: [], licenses: ['MIT'] }).isOk()).toBe(
-      true
-    );
+    const running = { phase: 'running', stages: { config: 'running' }, activity: [] };
+    expect(validateApiResponse('merge.run', running).isOk()).toBe(true);
+    expect(
+      validateApiResponse('merge.approve', { files: 2, deps: [], licenses: ['MIT'] }).isOk()
+    ).toBe(true);
 
     // A proposal missing a selection is refused on the request field.
     const refused = validateApiRequest('merge.run', { selectionA: ['src/a.ts'] });
@@ -141,8 +211,7 @@ describe('CLI↔Web contract conformance (P-252)', () => {
       expect('field' in refused.error && refused.error.field).toBe('api.request');
     }
 
-    // The document advertises it, and it says the route is a placeholder until
-    // P-192's REST surface exists — the honest record, not an invented handler.
+    // The document advertises the workspace-backed route.
     const document = buildOpenApiDocument();
     expect(document.isOk()).toBe(true);
     if (document.isOk()) {
@@ -152,10 +221,10 @@ describe('CLI↔Web contract conformance (P-252)', () => {
       expect(merge?.['post']).toHaveProperty('requestBody');
     }
     const route = API_ROUTES.find(candidate => candidate.id === 'merge.run');
-    expect(route?.placeholderResponse).toBe(true);
+    expect(route?.placeholderResponse).toBeUndefined();
     expect(routeIdFor('POST', '/api/merge')).toBe('merge.run');
 
-    // `serve` answers the unknown-path 404 for it today: no invented handler.
+    // An app constructed without a workspace has no side-effecting route.
     const app = createApp();
     const live = await app.handle(
       request('/api/merge', {

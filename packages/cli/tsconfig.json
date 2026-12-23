@@ -5,6 +5,6 @@
     "outDir": "dist",
     "lib": ["ES2022"]
   },
-  "include": ["src/**/*"],
+  "include": ["src/**/*", "../core/src/types/**/*.d.ts"],
   "exclude": ["node_modules", "dist"]
 }

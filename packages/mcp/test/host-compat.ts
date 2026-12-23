@@ -535,8 +535,8 @@ async function main(): Promise<void> {
       cursor: 'not run',
       reason: 'no MCP host is installable in this environment',
       commands: [
-        'claude mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server',
-        'opencode mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server --http',
+        'claude mcp add repo-stitcher -- bun packages/mcp/src/index.ts',
+        'opencode mcp add repo-stitcher -- bun packages/mcp/src/index.ts --http',
         'cursor: add packages/mcp/src/index.ts as a stdio MCP server in settings',
       ],
     },

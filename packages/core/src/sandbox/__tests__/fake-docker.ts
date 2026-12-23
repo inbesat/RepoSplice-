@@ -298,6 +298,7 @@ export interface FakeWorkflowRun {
   status: string;
   conclusion: string | null;
   html_url?: string;
+  name?: string;
 }
 
 /**

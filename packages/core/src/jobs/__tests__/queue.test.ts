@@ -46,6 +46,17 @@ afterEach(() => {
 });
 
 describe('P-239 job queue', () => {
+  it('upgrades an existing queue without losing persisted jobs', async () => {
+    db.exec(PIPELINE_JOBS_TABLE_SQL.replace('  lease_token TEXT,\n', ''));
+    db.query(
+      `INSERT INTO ${JOBS_TABLE_NAME} (id, kind, status, created_at) VALUES (?, ?, ?, ?)`
+    ).run('legacy', 'stitch', 'queued', T1);
+    const { q } = queue();
+    const found = (await q.get('legacy'))._unsafeUnwrap();
+    expect(found?.status).toBe('queued');
+    expect((await q.claim('legacy', 'worker'))._unsafeUnwrap()?.leaseToken).toBeDefined();
+  });
+
   it('lifecycle', async () => {
     const at = (ms: number): string => new Date(Date.parse(T1) + ms).toISOString();
     const { q, tick } = queue();
@@ -101,7 +112,7 @@ describe('P-239 job queue', () => {
 
     // finish → succeeded, recording the result and releasing the lease.
     tick(at(2 * MINUTE));
-    const finished = await q.finish(job.id, { commitTarget: '/tmp/c' });
+    const finished = await q.finish(job.id, { commitTarget: '/tmp/c' }, claimed.value?.leaseToken);
     expect(finished.isOk()).toBe(true);
     if (finished.isErr()) return;
     expect(finished.value.status).toBe('succeeded');
@@ -133,8 +144,8 @@ describe('P-239 job queue', () => {
     const second = queue({ emit: e => events.push(e) });
     const j2 = await second.q.enqueue({ kind: 'stitch', ctx: {} });
     if (j2.isOk()) {
-      await second.q.claim(j2.value.id, 'w1');
-      await second.q.finish(j2.value.id, {});
+      const lease = (await second.q.claim(j2.value.id, 'w1'))._unsafeUnwrap();
+      await second.q.finish(j2.value.id, {}, lease?.leaseToken);
     }
     expect(events.map(e => e.to)).toEqual(['running', 'succeeded']);
     expect(events[0]?.type).toBe('job:transition');
@@ -207,8 +218,12 @@ describe('P-239 job queue', () => {
     // A running job can PAUSE — the licence-verdict / HIL case (P-160) — and the
     // pause records WHY, releases the lease, and is resumable.
     await q.enqueue({ id: 'j-pause', kind: 'stitch', ctx: {} });
-    await q.claim('j-pause', 'worker-1');
-    const paused = await q.pause('j-pause', { reason: 'awaiting HIL approval' });
+    const parkLease = (await q.claim('j-pause', 'worker-1'))._unsafeUnwrap();
+    const paused = await q.pause(
+      'j-pause',
+      { reason: 'awaiting HIL approval' },
+      parkLease?.leaseToken
+    );
     expect(paused.isOk()).toBe(true);
     if (paused.isErr()) return;
     expect(paused.value.status).toBe('paused');
@@ -226,17 +241,63 @@ describe('P-239 job queue', () => {
 
     // A failed job may retry; a succeeded one may not be cancelled.
     await q.enqueue({ id: 'j-fail', kind: 'stitch', ctx: {} });
-    await q.claim('j-fail', 'worker-1');
-    const failed = await q.fail('j-fail', { message: 'transient' });
+    const failLease = (await q.claim('j-fail', 'worker-1'))._unsafeUnwrap();
+    const failed = await q.fail('j-fail', { message: 'transient' }, failLease?.leaseToken);
     expect(failed.isOk()).toBe(true);
     if (failed.isOk()) expect(failed.value.error).toEqual({ message: 'transient' });
-    expect((await q.claim('j-fail', 'worker-3')).isOk()).toBe(true);
+    const retry = (await q.claim('j-fail', 'worker-3'))._unsafeUnwrap();
 
-    const done = await q.finish('j-fail', {});
+    const done = await q.finish('j-fail', {}, retry?.leaseToken);
     expect(done.isOk()).toBe(true);
     const tooLate = await q.cancel('j-fail');
     expect(tooLate.isErr()).toBe(true);
     if (tooLate.isErr()) expect(tooLate.error.code).toBe('ILLEGAL_TRANSITION');
+  });
+
+  it('rejects writes from an expired lease after the same owner reclaims a job', async () => {
+    const start = Date.parse(T1);
+    let at = start;
+    const first = new JobQueue({ db, now: () => new Date(at).toISOString() });
+    const second = new JobQueue({ db, now: () => new Date(at).toISOString() });
+    await first.enqueue({ id: 'reclaimed', kind: 'stitch', ctx: {} });
+    const old = (await first.claim('reclaimed', 'worker', MINUTE))._unsafeUnwrap()?.leaseToken;
+    if (old === undefined) return expect(old).toBeDefined();
+
+    at += MINUTE;
+    expect((await second.requeueStale())._unsafeUnwrap()).toBe(1);
+    const current = (await second.claim('reclaimed', 'worker', MINUTE))._unsafeUnwrap()?.leaseToken;
+    expect(current).toBeDefined();
+    expect(current).not.toBe(old);
+
+    expect((await first.finish('reclaimed', { stale: true }, old))._unsafeUnwrapErr().code).toBe(
+      'ABORTED'
+    );
+    expect(
+      (await first.setStageStatus('reclaimed', { records: [] }, old))._unsafeUnwrapErr().code
+    ).toBe('ABORTED');
+    expect((await first.renewLease('reclaimed', old))._unsafeUnwrapErr().code).toBe('ABORTED');
+    expect(
+      (await second.finish('reclaimed', { current: true }, current))._unsafeUnwrap().result
+    ).toEqual({ current: true });
+  });
+
+  it('keeps a renewed claim out of the crash sweep', async () => {
+    const start = Date.parse(T1);
+    let at = start;
+    const q = new JobQueue({ db, now: () => new Date(at).toISOString() });
+    await q.enqueue({ id: 'renewed', kind: 'stitch', ctx: {} });
+    const token = (await q.claim('renewed', 'worker', MINUTE))._unsafeUnwrap()?.leaseToken;
+    if (token === undefined) return expect(token).toBeDefined();
+    at += MINUTE / 2;
+    expect((await q.renewLease('renewed', token, MINUTE))._unsafeUnwrap()).toBe(
+      new Date(start + MINUTE * 1.5).toISOString()
+    );
+    at += MINUTE / 2;
+    expect(
+      (await q.pauseExpired('renewed', new Date(at).toISOString()))._unsafeUnwrap()
+    ).toBeUndefined();
+    expect((await q.requeueStale())._unsafeUnwrap()).toBe(0);
+    expect((await q.get('renewed'))._unsafeUnwrap()?.status).toBe('running');
   });
 
   it('stale requeue', async () => {
@@ -299,8 +360,8 @@ describe('P-239 job queue', () => {
     await q.enqueue({ id: 'b1', kind: 'audit', ctx: {} });
     clock = at(2 * MINUTE);
     await q.enqueue({ id: 'a2', kind: 'stitch', ctx: {} });
-    await q.claim('a2', 'worker-1');
-    await q.finish('a2', { ok: true });
+    const lease = (await q.claim('a2', 'worker-1'))._unsafeUnwrap();
+    await q.finish('a2', { ok: true }, lease?.leaseToken);
 
     // Newest first.
     const all = await q.list();

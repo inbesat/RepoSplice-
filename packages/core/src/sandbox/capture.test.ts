@@ -171,7 +171,7 @@ describe('P-173 capture', () => {
 
     // The json format reads the raw stream instead of the demuxed arrays.
     const raw = manager();
-    const jsonClient = makeFakeCaptureClient({ follow: ['{"t":1}', '{"t":2}'] });
+    const jsonClient = makeFakeCaptureClient({ follow: ['{"t":1}\n', '{"t":2}\n'] });
     const jsonCaptured = await raw.capture(jsonClient.client, 'run-2', 'c2', { format: 'json' });
     expect(jsonCaptured.isOk() && jsonCaptured.value.logs).toEqual(['{"t":1}', '{"t":2}']);
     expect(jsonClient.calls.follow).toEqual(['c2']);
@@ -199,6 +199,55 @@ describe('P-173 capture', () => {
     const okCapture = await fits.capture(c2, 'run-fit', 'c2');
     expect(okCapture.isOk()).toBe(true);
     expect(DEFAULT_LOG_CAPACITY).toBeGreaterThan(100);
+  });
+
+  it('reassembles JSON records before scrubbing secrets and decoding UTF-8', async () => {
+    const mgr = manager({ secrets: ['secret-value'] });
+    const { client } = makeFakeCaptureClient({ follow: ['{"token":"sec', 'ret-value"}\n'] });
+    const result = await mgr.capture(client, 'split', 'c', { format: 'json' });
+    expect(result.isOk()).toBe(true);
+    expect(mgr.logs('split')).toHaveLength(1);
+    expect(mgr.logs('split').join('')).not.toContain('secret-value');
+    const bytes = Buffer.from('{"text":"é"}\n');
+    client.followLogs = async () => ok(Readable.from([bytes.subarray(0, 10), bytes.subarray(10)]));
+    await mgr.capture(client, 'utf8', 'c', { format: 'json' });
+    expect(mgr.logs('utf8')).toEqual(['{"text":"é"}']);
+  });
+
+  it('reports raw stream errors and rejects oversized records', async () => {
+    const mgr = manager();
+    const { client } = makeFakeCaptureClient();
+    client.followLogs = async () =>
+      ok(
+        new Readable({
+          read() {
+            this.destroy(new Error('broken'));
+          },
+        })
+      );
+    const failed = await mgr.capture(client, 'broken', 'c', { format: 'json' });
+    expect(failed.isErr() && failed.error.code).toBe('DOCKER_ERROR');
+    client.followLogs = async () => ok(Readable.from([Buffer.alloc(1024 * 1024, 65)]));
+    const huge = await mgr.capture(client, 'huge', 'c', { format: 'json' });
+    expect(huge.isErr() && huge.error.code).toBe('SANDBOX_LOG_LIMIT');
+    expect(mgr.logs('huge')).toEqual([]);
+  });
+
+  it('enforces the archive budget while copying and removes partial output', async () => {
+    const docker = makeFakeDocker([]);
+    docker.getContainer('c').getArchive = async () => Readable.from([Buffer.alloc(2048)]);
+    const client = new SandboxClient({ docker });
+    const host = join(root, 'bounded-copy');
+    const result = await manager({ maxArtifactBytes: 1024 }).extractArtifacts(
+      client,
+      'run',
+      'c',
+      ['/workspace/dist'],
+      host
+    );
+    expect(result.isErr() && result.error.code).toBe('SANDBOX_ARTIFACT_LIMIT');
+    const { readdir } = await import('node:fs/promises');
+    expect(await readdir(join(host, 'run'))).toEqual([]);
   });
 
   it('extracts artifacts', async () => {

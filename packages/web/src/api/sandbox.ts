@@ -1,14 +1,8 @@
-// Client contracts for the sandbox results view (P-221).
-// The serve endpoints (/api/sandbox/result, /api/sandbox/capabilities,
-// /api/sandbox/artifact) do NOT exist yet — P-192's handler map is deferred —
-// so these are the web-side contracts the server must satisfy (P-177 / P-178
-// aggregates). Wire types are LOCAL: web's tsconfig rootDir cannot pull the
-// @repo-stitcher/core barrel (TS6059, P-219 precedent). Field semantics mirror
-// core's BuildResult {pass, command, exitCode, durationMs, logs} and the
-// P-176 verify verdict.
+// P-221: what Docker reported for a run's build and tests.
+
 import { describeFailure } from './repos.js';
 
-export type SandboxBackendKind = 'docker' | 'gh-fallback' | 'unavailable';
+export type SandboxBackendKind = 'docker' | 'unavailable';
 
 export interface SandboxCapabilities {
   backend: SandboxBackendKind;
@@ -28,6 +22,9 @@ export interface SandboxTestFailure {
 }
 
 export interface SandboxTestsInfo {
+  command?: string;
+  exit?: number;
+  durationMs?: number;
   passed: number;
   failed: number;
   skipped: number;
@@ -39,30 +36,23 @@ export interface SandboxLogSection {
   lines: string[];
 }
 
-export interface SandboxArtifact {
-  path: string;
-  size?: number;
-}
-
-export interface SandboxLimits {
-  timeoutMs: number;
-  memoryMb: number;
-}
-
-export type SandboxVerdict = 'pass' | 'fail' | 'warn';
-
-export interface SandboxResult {
-  jobId: string;
-  build: SandboxBuildInfo;
-  tests: SandboxTestsInfo;
+/** The evidence one run saved. A project without a script has no entry for it. */
+export interface SandboxEvidence {
+  image?: string;
+  network?: boolean;
+  build?: SandboxBuildInfo;
+  tests?: SandboxTestsInfo;
   logs: SandboxLogSection[];
-  artifacts: SandboxArtifact[];
-  limits: SandboxLimits;
-  verdict: SandboxVerdict;
+  limits: { timeoutMs: number; memoryMb: number };
+  verdict: 'pass' | 'fail';
+}
+
+export interface SandboxResult extends SandboxEvidence {
+  jobId: string;
 }
 
 export async function getSandboxResult(jobId: string): Promise<SandboxResult> {
-  const response = await fetch(`/api/sandbox/result/${encodeURIComponent(jobId)}`);
+  const response = await fetch(`/api/sandbox/${encodeURIComponent(jobId)}`);
   if (!response.ok) throw new Error(await describeFailure(response));
   return (await response.json()) as SandboxResult;
 }

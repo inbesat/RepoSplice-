@@ -1,14 +1,7 @@
-// P-213 — the slot-agnostic file tree. Loads the flat entry list for a source
-// via api/tree.ts, derives the hierarchy here (the flat list stays the single
-// source of truth), and renders it through react-arborist's virtualized Tree.
-//
-// OWNERSHIP: the LIB owns expand/collapse state (its open-slice) and the
-// indent; this component owns only the CHECKED file paths. P-214 binds a
-// second instance to slot B unchanged. Selection changes are emitted from the
-// click handlers (not an effect) so the parent store update can't loop back
-// into this component's state.
+// P-213: the file tree for one repository. react-arborist owns which folders are open;
+// this component owns only the checked file paths.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { HTMLAttributes, JSX, KeyboardEvent, ReactNode } from 'react';
 import { Tree } from 'react-arborist';
 import type { NodeApi, NodeRendererProps, TreeApi } from 'react-arborist';
@@ -16,11 +9,17 @@ import type { SourceRecord } from '../api/repos.js';
 import { getTree, getTreePage } from '../api/tree.js';
 import type { TreeEntry } from '../api/tree.js';
 import { useVirtualTree } from '../hooks/useVirtualTree.js';
-import { TreeNode } from './TreeNode.js';
+import { useViewport } from '../hooks/useViewport.js';
+import { Notice, plural } from './kit.js';
+import { TreeNode, formatSize } from './TreeNode.js';
 import type { TreeNodeData } from './TreeNode.js';
+
+/** Folders are opened for this many search results. */
+const MAX_REVEALED = 200;
 
 export interface FileTreeProps {
   readonly source: SourceRecord;
+  readonly selection?: readonly string[];
   /** Called with the sorted list of checked FILE paths after every change. */
   readonly onSelectionChange?: (paths: readonly string[]) => void;
   /** Called once per successful load with the flat entry list (P-214 cross-highlight). */
@@ -36,57 +35,53 @@ export interface FileTreeProps {
   readonly apiRef?: { current: TreeApi<TreeNodeData> | null };
 }
 
-/** Derive the hierarchy from the flat list: dirs synthesized from segments,
- * explicit dir entries merged in, dirs before files, alphabetical. */
+/** Derive the hierarchy from the flat list. Folders come first, then names in order. */
 export function buildTree(entries: readonly TreeEntry[]): TreeNodeData[] {
-  const nodes = new Map<string, TreeNodeData>();
-  const ensureDir = (path: string): TreeNodeData => {
-    let dir = nodes.get(path);
-    if (!dir) {
-      dir = { id: path, name: lastSegment(path), path, type: 'dir', size: 0, children: [] };
-      nodes.set(path, dir);
-    }
-    return dir;
+  type Draft = Omit<TreeNodeData, 'children'> & { children?: Draft[] };
+  const roots: Draft[] = [];
+  const folders = new Map<string, Draft>();
+  const siblingsOf = (path: string): Draft[] => {
+    const cut = path.lastIndexOf('/');
+    return cut < 0 ? roots : (folder(path.slice(0, cut)).children ??= []);
   };
-  for (const entry of entries) {
-    const segments = entry.path.split('/');
-    segments.forEach((segment, index) => {
-      const path = segments.slice(0, index + 1).join('/');
-      if (index === segments.length - 1 && entry.type === 'file') {
-        nodes.set(path, { id: path, name: segment, path, type: 'file', size: entry.size });
-      } else {
-        ensureDir(path);
-      }
-    });
+  const folder = (path: string): Draft => {
+    const known = folders.get(path);
+    if (known !== undefined) return known;
+    const made: Draft = {
+      id: path,
+      name: lastSegment(path),
+      path,
+      type: 'dir',
+      size: 0,
+      children: [],
+    };
+    folders.set(path, made);
+    siblingsOf(path).push(made);
+    return made;
+  };
+  for (const { path, type, size } of entries) {
+    if (type === 'dir') folder(path);
+    else siblingsOf(path).push({ id: path, name: lastSegment(path), path, type, size });
   }
-  const childrenOf = (prefix: string): TreeNodeData[] => {
-    const own = [...nodes.values()].filter(node => {
-      const relative =
-        prefix === ''
-          ? node.path
-          : node.path.startsWith(`${prefix}/`)
-            ? node.path.slice(prefix.length + 1)
-            : null;
-      return relative !== null && !relative.includes('/');
-    });
-    return own
-      .sort(dirsFirst)
-      .map(node => (node.type === 'dir' ? { ...node, children: childrenOf(node.path) } : node));
-  };
-  return childrenOf('');
+  for (const made of folders.values()) made.children?.sort(dirsFirst);
+  return roots.sort(dirsFirst);
 }
 
 function lastSegment(path: string): string {
   return path.split('/').at(-1) ?? path;
 }
 
-function dirsFirst(a: TreeNodeData, b: TreeNodeData): number {
+function dirsFirst(
+  a: Pick<TreeNodeData, 'type' | 'name'>,
+  b: Pick<TreeNodeData, 'type' | 'name'>
+): number {
   if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
   return a.name.localeCompare(b.name);
 }
 
 export function FileTree({
   source,
+  selection,
   onSelectionChange,
   onLoaded,
   highlightPaths,
@@ -95,11 +90,19 @@ export function FileTree({
 }: FileTreeProps): JSX.Element {
   const [entries, setEntries] = useState<readonly TreeEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
+  const [localChecked, setLocalChecked] = useState<ReadonlySet<string>>(new Set());
+  const checked = useMemo(
+    () => (selection === undefined ? localChecked : new Set(selection)),
+    [selection, localChecked]
+  );
   // P-232: debounced 'find file' filter + the arborist ref for programmatic
   // open/scroll (filter auto-navigation and tests).
   const [rawFilter, setRawFilter] = useState('');
   const [query, setQuery] = useState('');
+  const [round, setRound] = useState(0);
+  const searchId = useId();
+  // A row is a tap target on a touch screen.
+  const rowHeight = useViewport() === 'wide' ? 32 : 44;
   const treeRef = useRef<TreeApi<TreeNodeData> | null>(null);
 
   useEffect(() => {
@@ -121,7 +124,7 @@ export function FileTree({
     // onLoaded is omitted from deps on purpose: the parent's handler is
     // stable and a re-call on its identity change would double-fire the
     // load report.
-  }, [source.id, source.ref]);
+  }, [source.id, source.ref, round]);
 
   // P-232: 200 ms debounce between typing and filtering.
   useEffect(() => {
@@ -161,30 +164,25 @@ export function FileTree({
         keep.add(segments.slice(0, index).join('/'));
       }
     }
-    return list.filter(entry => entry.type === 'dir' || keep.has(entry.path));
+    return list.filter(entry => keep.has(entry.path));
   }, [entries, query]);
 
-  // Ancestors open + first match scrolls (a moment after the data lands so
-  // the fresh rows exist in arborist's index).
-  const firstMatch = useMemo(() => {
-    if (query === '') return undefined;
-    return filteredEntries.find(
-      entry => entry.type === 'file' && entry.path.toLowerCase().includes(query)
-    );
-  }, [filteredEntries, query]);
+  // Open the folders around what was found and bring the first one into view.
   useEffect(() => {
     const api = treeRef.current;
-    if (api === null || firstMatch === undefined) return;
-    const segments = firstMatch.path.split('/');
-    for (let index = 1; index < segments.length; index += 1) {
-      api.open(segments.slice(0, index).join('/'));
+    if (api === null || query === '') return;
+    const found = filteredEntries.filter(entry => entry.type === 'file').slice(0, MAX_REVEALED);
+    for (const { path } of found) {
+      const segments = path.split('/');
+      for (let index = 1; index < segments.length; index += 1) {
+        api.open(segments.slice(0, index).join('/'));
+      }
     }
-    try {
-      void api.scrollTo(firstMatch.path);
-    } catch {
-      // jsdom has no layout — scroll position is best-effort.
+    if (found[0] !== undefined) {
+      // Nothing to scroll without a layout, as in the unit tests.
+      void Promise.resolve(api.scrollTo(found[0].path)).catch(() => undefined);
     }
-  }, [firstMatch, query]);
+  }, [filteredEntries, query]);
 
   // Publish the api instance for the caller (tests use it to force scrolls).
   useEffect(() => {
@@ -198,7 +196,7 @@ export function FileTree({
   );
 
   const applyChecked = (next: ReadonlySet<string>): void => {
-    setChecked(next);
+    if (selection === undefined) setLocalChecked(next);
     onSelectionChange?.([...next].sort());
   };
 
@@ -226,50 +224,66 @@ export function FileTree({
   const filePaths = fileEntries.map(entry => entry.path);
   const highlightSet = useMemo(() => new Set(highlightPaths ?? []), [highlightPaths]);
   const allSelected = filePaths.length > 0 && filePaths.every(path => checked.has(path));
+  // With a search active this only touches the files found, so earlier picks survive.
   const toggleAll = (): void => {
-    applyChecked(allSelected ? new Set() : new Set(filePaths));
+    const next = new Set(checked);
+    for (const path of filePaths) {
+      if (allSelected) next.delete(path);
+      else next.add(path);
+    }
+    applyChecked(next);
   };
 
   if (error !== null) {
     return (
-      <div role="alert" className="text-danger">
-        ✘ {error}
+      <div className="space-y-3">
+        <Notice tone="danger">The files could not be listed. {error}</Notice>
+        <button type="button" className="btn" onClick={() => setRound(value => value + 1)}>
+          Try again
+        </button>
       </div>
     );
   }
   if (entries === null) {
-    return <p className="text-muted">Loading tree…</p>;
+    return <p className="text-muted">Reading the files…</p>;
   }
-  if (entries !== null && entries.length === 0) {
-    return <p className="text-muted">No files in this source.</p>;
-  }
-  if (fileEntries.length === 0 && query !== '') {
-    return <p className="text-muted">No files match the filter.</p>;
+  if (entries.length === 0) {
+    return <p>This repository has no committed files. Choose another one on the Source page.</p>;
   }
 
-  const selectedBytes = fileEntries
+  const allFiles = entries.filter(entry => entry.type === 'file');
+  const selectedBytes = allFiles
     .filter(entry => checked.has(entry.path))
     .reduce((sum, entry) => sum + entry.size, 0);
   const header = (
-    <div className="mb-2 flex items-center gap-2">
-      <input
-        type="checkbox"
-        aria-label="Select all"
-        checked={allSelected}
-        onChange={toggleAll}
-        className="h-4 w-4 cursor-pointer"
-      />
-      <span className="text-body text-muted" data-testid="tree-counts">
-        {fileEntries.length} files, {checked.size} selected, {formatBytes(selectedBytes)}
-      </span>
-      <input
-        type="search"
-        aria-label="find file"
-        placeholder="Find a file…"
-        value={rawFilter}
-        onChange={event => setRawFilter(event.target.value)}
-        className="ml-auto min-h-11 rounded border border-border bg-surface px-2 text-body text-text"
-      />
+    <div className="mb-3 space-y-3">
+      <div>
+        <label className="label" htmlFor={searchId}>
+          Find a file
+        </label>
+        <input
+          id={searchId}
+          type="search"
+          value={rawFilter}
+          onChange={event => setRawFilter(event.target.value)}
+          className="field"
+          spellCheck={false}
+        />
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-x-4">
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            disabled={filePaths.length === 0}
+            onChange={toggleAll}
+          />
+          {query === '' ? 'Select all' : `Select the ${filePaths.length} found`}
+        </label>
+        <span className="text-muted" data-testid="tree-counts" role="status">
+          {checked.size} of {plural(allFiles.length, 'file')} selected, {formatSize(selectedBytes)}
+        </span>
+      </div>
     </div>
   );
 
@@ -311,6 +325,10 @@ export function FileTree({
     } else if (event.key === 'ArrowUp' && index > 0) {
       event.preventDefault();
       rows[index - 1]?.focus();
+    } else if (event.key === ' ' && event.target === event.currentTarget) {
+      event.preventDefault();
+      if (node.isLeaf) toggleFile(node.data.path);
+      else toggleDir(node.data.path);
     } else if (event.key === 'ArrowRight' && !node.isLeaf && !node.isOpen) {
       event.preventDefault();
       node.toggle();
@@ -351,6 +369,7 @@ export function FileTree({
   return (
     <div>
       {header}
+      {filePaths.length === 0 && query !== '' && <p>No file matches “{rawFilter.trim()}”.</p>}
       <Tree
         ref={treeRef}
         data={treeData}
@@ -358,7 +377,7 @@ export function FileTree({
         onToggle={id => {
           if (id !== null) vtree.handleToggled(id);
         }}
-        rowHeight={28}
+        rowHeight={rowHeight}
         indent={16}
         height={height}
         width="100%"
@@ -366,19 +385,11 @@ export function FileTree({
         disableDrop
         disableEdit
         disableMultiSelection
-        aria-label="File tree"
+        aria-label={`Files in ${source.repo ?? source.path ?? source.id}`}
         renderRow={rowWrapper}
       >
         {rowRenderer}
       </Tree>
     </div>
   );
-}
-
-/** Same formatting as TreeNode's file rows, reused for the header total. */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${Math.max(1, Math.round(kb))} KB`;
-  return `${(kb / 1024).toFixed(1)} MB`;
 }

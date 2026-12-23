@@ -191,7 +191,7 @@ export function readSources(
 export function providerNames(store: Result<StitchStore, StitchError> | null): string[] {
   const providers = new Set<string>();
   for (const [provider, envKey] of Object.entries(PROVIDER_ENV_KEYS)) {
-    if (envKey !== '' && process.env[envKey] !== undefined) providers.add(provider);
+    if (envKey !== '' && process.env[envKey]) providers.add(provider);
   }
   if (store !== null && store.isOk()) {
     const snapshot = store.value.snapshotRedacted();
@@ -326,7 +326,8 @@ function coerceEnvValue(value: string, template: unknown): unknown {
 function overlayEnv(raw: Record<string, unknown>, env: Record<string, string | undefined>): void {
   for (const [provider, envKey] of Object.entries(PROVIDER_ENV_KEYS)) {
     const value = env[envKey];
-    if (envKey === '' || value === undefined) continue;
+    // `KEY=` in a .env file means the key is not set.
+    if (envKey === '' || !value) continue;
     if (!(provider in defaultConfig)) continue;
     raw[provider] = { ...asRecord(raw[provider]), apiKey: value };
   }

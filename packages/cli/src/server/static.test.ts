@@ -124,4 +124,18 @@ describe('static serving (P-235)', () => {
     expect(body).toContain('stitch serve');
     expect(body).toContain('build');
   });
+
+  it('returns JSON 404 for unknown API paths without a web build configured', async () => {
+    const app = createApp();
+    for (const path of ['/api', '/api/nope']) {
+      const response = await app.handle(new Request(`http://localhost:3434${path}`));
+      expect(response.status).toBe(404);
+      expect(response.headers.get('content-type')).toContain('application/json');
+      expect(await response.json()).toEqual({ message: 'not found' });
+    }
+
+    const page = await app.handle(new Request('http://localhost:3434/review'));
+    expect(page.status).toBe(200);
+    expect(page.headers.get('content-type')).toContain('text/html');
+  });
 });

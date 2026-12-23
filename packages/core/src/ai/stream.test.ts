@@ -212,3 +212,30 @@ describe('P-136 stream: toString', () => {
     expect(text).toBe('Hello world');
   });
 });
+
+describe('stream: provider failures reported as a response', () => {
+  it('surfaces the provider lastError as an error chunk', async () => {
+    const provider: ChatProvider = {
+      name: 'sdk',
+      model: 'm',
+      provider: 'openai',
+      id: 'openai/m',
+      lastError: { kind: 'auth', message: 'bad key', providerName: 'openai', retryable: false },
+      async *chat() {
+        yield {
+          content: '',
+          toolCalls: [],
+          finishReason: 'error',
+          usage: { input: 0, output: 0, total: 0 },
+        };
+      },
+      countTokens: () => 0,
+      isRetryable: () => false,
+    } as ChatProvider;
+    const chunks = [];
+    for await (const chunk of streamChat(provider, [], [])) chunks.push(chunk);
+    expect(chunks).toEqual([
+      { type: 'error', error: expect.objectContaining({ kind: 'auth', message: 'bad key' }) },
+    ]);
+  });
+});

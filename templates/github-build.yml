@@ -7,11 +7,15 @@
 # `packages/core/src/sandbox/fallback.ts` — a missing value is a typed error at
 # render time rather than a broken workflow on a runner.
 name: stitch-sandbox
+run-name: sandbox:${{ inputs.job_id }}
 on:
   workflow_dispatch:
     inputs:
-      jobId:
+      job_id:
         description: repo-stitcher job id (correlation)
+        required: true
+      sha:
+        description: commit under test
         required: true
       ecosystem:
         description: ecosystem under test
@@ -22,6 +26,8 @@ jobs:
     timeout-minutes: {{timeoutMinutes}}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
       - name: Install
         run: {{install}}
       - name: Build

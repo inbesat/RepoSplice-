@@ -1,14 +1,5 @@
-// P-211 — the `/api/repos/*` client contract.
-//
-// THE HANDOFF NOTE: "The `/api/repos/*` contract is set here." The CLI server
-// (P-193) serves /health, /api/provenance|jobs|settings — the repos endpoints
-// do NOT exist yet (checked); the shapes below are the contract the server
-// side must implement. Until then every call 404s in a live `stitch serve`
-// — harmless (the error surfaces), and the tests mock fetch.
-//
-// Plain async functions that THROW on non-ok: the picker catches and renders
-// the message (P-228 surfaces it; no neverthrow on the web side — fetch
-// rejection IS the error path).
+// P-211: the repository calls. They throw with the server's own message, which the picker
+// shows as it is.
 
 import type { SourceRecord } from '@repo-stitcher/shared';
 
@@ -56,4 +47,19 @@ export async function describeFailure(response: Response): Promise<string> {
     // Non-JSON body — fall through to the status text.
   }
   return `${response.status} ${response.statusText}`;
+}
+
+/** The last segment is enough to recognise a repository in a narrow cell. */
+export function shortName(source: SourceRecord): string {
+  return lastPart(source.repo ?? source.path ?? source.id);
+}
+
+/** The last part of a path or an "owner/name". */
+export function lastPart(name: string): string {
+  return (
+    name
+      .split(/[\\/]/)
+      .filter(part => part !== '')
+      .at(-1) ?? name
+  );
 }

@@ -228,9 +228,12 @@ describe('P-179 client wiring', () => {
 
     expect(result.isOk()).toBe(true);
     const env = created[0]?.Env ?? [];
-    // Exactly the sanitised spec env — no host variables were added, and no
-    // secret-keyed variable survived.
-    expect([...env].sort()).toEqual(['NODE_ENV=test', 'PATH=/usr/bin']);
+    // Only the sanitised spec env and the explicit writable-cache default, never host env.
+    expect([...env].sort()).toEqual([
+      'NODE_ENV=test',
+      'PATH=/usr/bin',
+      'XDG_CACHE_HOME=/tmp/.cache',
+    ]);
     expect(env.some(entry => entry.startsWith('GITHUB_TOKEN='))).toBe(false);
   });
 

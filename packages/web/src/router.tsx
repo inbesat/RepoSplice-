@@ -1,15 +1,5 @@
-// P-210 — the router: step ↔ route ↔ page, centralized. P-228 — every page
-// sits inside its OWN <ErrorBoundary> inside a ROOT boundary on the shell, so
-// one failing panel never white-screens the app (components/ErrorBoundary).
-//
-// THE HANDOFF NOTE LIVES HERE: "keep step id ↔ route key mapping centralized
-// in router.tsx for the stepper" — `STEPS` is that mapping, and Stepper.tsx
-// imports it rather than re-declaring its own list.
-//
-// Route access is OPEN in P-210 (deep links render, per `routes placeholders`);
-// the stepper's locked affordance is a UI gate. Route guards (can-proceed from
-// P-215's selectors) bind in later phases — a placeholder page today beats a
-// dead deep link.
+// P-210: step, route and page in one place; the stepper reads STEPS from here. Every page
+// has its own error boundary (P-228) and its own chunk (P-237).
 
 import { lazy, Suspense, type ComponentType, type JSX } from 'react';
 import { Navigate, Route, Routes } from 'react-router';
@@ -17,10 +7,6 @@ import { AppShell } from './shell/AppShell.js';
 import { ThemeProvider } from './theme/ThemeProvider.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
 
-// P-237 — route-level code splitting. Every page is a separate chunk, so the
-// initial load carries the shell only: the diff vendor (react-diff-viewer)
-// rides the review chunk instead of the entry bundle. The pages export named
-// components, so each lazy factory maps the module to its default export.
 const SourcesPage = lazy(() =>
   import('./pages/SourcesPage.js').then(module => ({ default: module.SourcesPage }))
 );
@@ -39,27 +25,26 @@ const ResultsPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage.js').then(module => ({ default: module.SettingsPage }))
 );
+const HistoryPage = lazy(() =>
+  import('./pages/HistoryPage.js').then(module => ({ default: module.HistoryPage }))
+);
+const JobPage = lazy(() =>
+  import('./pages/JobPage.js').then(module => ({ default: module.JobPage }))
+);
 
-/** The placeholder while a route chunk loads. */
-function RouteFallback(): JSX.Element {
-  return <p className="text-muted">Loading…</p>;
-}
-
-/** One flow step: the id the store keys by, the route, the label, the page. */
+/** One flow step. The visible label is translated from `step.<id>`. */
 export interface StepDef {
   readonly id: 'sources' | 'select' | 'stitch' | 'review' | 'results';
   readonly path: string;
-  readonly label: string;
   readonly Page: ComponentType;
 }
 
-/** The five-step flow, in order (Sources → Select → Stitch → Review → Results). */
 export const STEPS: readonly StepDef[] = [
-  { id: 'sources', path: '/sources', label: 'Sources', Page: SourcesPage },
-  { id: 'select', path: '/select', label: 'Select', Page: SelectPage },
-  { id: 'stitch', path: '/stitch', label: 'Stitch', Page: MergePage },
-  { id: 'review', path: '/review', label: 'Review', Page: ReviewPage },
-  { id: 'results', path: '/results', label: 'Results', Page: ResultsPage },
+  { id: 'sources', path: '/sources', Page: SourcesPage },
+  { id: 'select', path: '/select', Page: SelectPage },
+  { id: 'stitch', path: '/stitch', Page: MergePage },
+  { id: 'review', path: '/review', Page: ReviewPage },
+  { id: 'results', path: '/results', Page: ResultsPage },
 ];
 
 /** The step whose route matches a pathname, or undefined. */
@@ -67,7 +52,16 @@ export function stepForPath(pathname: string): StepDef | undefined {
   return STEPS.find(step => step.path === pathname);
 }
 
-/** Root + per-route error boundaries (P-228) around the shell's pages. */
+function page(label: string, Page: ComponentType): JSX.Element {
+  return (
+    <ErrorBoundary label={label} key={label}>
+      <Suspense fallback={<p className="text-muted">Loading…</p>}>
+        <Page />
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
 export function AppShellRoutes(): JSX.Element {
   return (
     <ThemeProvider>
@@ -76,28 +70,11 @@ export function AppShellRoutes(): JSX.Element {
           <Route element={<AppShell />}>
             <Route index element={<Navigate to="/sources" replace />} />
             {STEPS.map(step => (
-              <Route
-                key={step.id}
-                path={step.path.slice(1)}
-                element={
-                  <ErrorBoundary label={step.id}>
-                    <Suspense fallback={<RouteFallback />}>
-                      <step.Page />
-                    </Suspense>
-                  </ErrorBoundary>
-                }
-              />
+              <Route key={step.id} path={step.path.slice(1)} element={page(step.id, step.Page)} />
             ))}
-            <Route
-              path="settings"
-              element={
-                <ErrorBoundary label="settings">
-                  <Suspense fallback={<RouteFallback />}>
-                    <SettingsPage />
-                  </Suspense>
-                </ErrorBoundary>
-              }
-            />
+            <Route path="history" element={page('history', HistoryPage)} />
+            <Route path="history/:jobId" element={page('job', JobPage)} />
+            <Route path="settings" element={page('settings', SettingsPage)} />
           </Route>
           <Route path="*" element={<Navigate to="/sources" replace />} />
         </Routes>

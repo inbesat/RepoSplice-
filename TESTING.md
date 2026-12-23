@@ -22,6 +22,33 @@ scripts, not pytest, and are run with `uv run --no-project python <file>.py`
 prints one `ok <name>` / `FAIL <name>: <error>` line per test and exits non-zero
 on failure.
 
+## Docker merge verification
+
+The CLI end-to-end suite has an opt-in test that runs the built binary against two temporary Git repositories and the real Docker daemon. The test checks a dry run, a published merge, an idempotent repeat, and a failing build. It reads both parents' commit messages from the child, validates the CycloneDX document, independently recomputes the published file hashes, and reopens SQLite to verify the job outcomes and stage records.
+
+On Windows PowerShell, make the sandbox image available, then run the suite.
+
+```powershell
+docker pull oven/bun:1.1
+$env:STITCH_TEST_DOCKER = '1'
+bun run --filter @repo-stitcher/cli test:e2e
+```
+
+Git, `git filter-repo`, and a reachable Docker daemon are required. The test passes `--offline` to the CLI and uses fixtures without external package dependencies.
+
+For source packages whose scripts call `node` or `npm`, build the repository's Node sandbox image. It includes Node 22, npm, and Bun.
+
+```powershell
+docker build --file packages/core/src/sandbox/Dockerfile.node --tag reposplice-sandbox-node:local packages/core/src/sandbox
+```
+
+Set the image in the merge project's `stitch.toml`.
+
+```toml
+[sandbox.overrideImage]
+node = "reposplice-sandbox-node:local"
+```
+
 ## Layout and naming
 
 - Colocate the suite with the source: `foo.ts` -> `foo.test.ts` beside it.

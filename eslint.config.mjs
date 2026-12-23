@@ -68,6 +68,10 @@ export default tseslint.config(
     },
   },
   {
+    files: ['**/*.mjs'],
+    languageOptions: { globals: { console: 'readonly', process: 'readonly' } },
+  },
+  {
     ignores: [
       '**/dist/**',
       '**/build/**',

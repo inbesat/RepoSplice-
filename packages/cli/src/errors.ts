@@ -141,7 +141,8 @@ const NEXT_STEPS: Partial<Record<StitchErrorCode, string>> = {
     'pick a configured provider in the config (`openrouter`, `anthropic`, `ollama`)',
   UNKNOWN_MODEL: 'pick a model the provider knows; `stitch doctor` shows provider health',
   NO_FAILOVER: 'add a fallback provider in the config, or fix the primary',
-  DEPENDENCY_CONFLICT: 'run `stitch deps --auto` to apply the resolver suggestions',
+  DEPENDENCY_CONFLICT: 'run `stitch deps --json` to inspect all conflicting constraints',
+  DEP_INSTALL_FAILED: 're-run with `--trace` to see the sandbox install output',
   INTERNAL: 're-run once with `--trace`; if it persists, file an issue with that output',
 };
 

@@ -56,12 +56,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: oven-sh/setup-bun@v1
       - run: bun install --frozen-lockfile
-      # The harness builds the binary itself (packages/cli/e2e/helpers.ts), so
-      # this job needs no separate build step: `test:e2e` runs the real build,
-      # then drives the built binary.
+      - run: sudo apt-get update && sudo apt-get install -y git-filter-repo
+      - run: docker pull oven/bun:1.1
       - run: bun run --filter @repo-stitcher/cli test:e2e
+        env:
+          STITCH_TEST_DOCKER: '1'
 
   perf:
     name: Web Perf (budgets)

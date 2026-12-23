@@ -1,14 +1,11 @@
-// P-220 — LicensePanel: report render, unknown decisions POST + update,
-// locked hard denies, verdict banner, and the approve-gate emission to
-// useLicensesStore (P-218 consumes `blockers`). Fetch is mocked; the
-// /api/licenses/* endpoints are client contracts until P-192/P-128 land.
+// P-220: the licence report, and deciding on a licence nothing recognises.
 
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
 import type { LicenseReportData } from '../api/licenses.js';
 import { useLicensesStore } from '../store/licenses.js';
-import { LicensePanel } from './LicensePanel.js';
+import { Refusal, serve } from '../test/server.js';
+import { LicensePanel, LicenseView } from './LicensePanel.js';
 
 const REPORT: LicenseReportData = {
   reportVersion: 1,
@@ -65,110 +62,85 @@ const REPORT: LicenseReportData = {
   ],
 };
 
-const fetchMock = vi.fn();
-
-function mockDispatch(): void {
-  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/api/licenses/decide')) {
-      return { ok: true, json: async () => ({}) };
-    }
-    return { ok: true, json: async () => REPORT };
-  });
-}
-
-async function panel(): Promise<void> {
-  render(<LicensePanel />);
-  await screen.findByText(/binutils/);
-}
-
-beforeEach(() => {
-  useLicensesStore.getState().reset();
-  fetchMock.mockReset();
-  vi.stubGlobal('fetch', fetchMock);
-  mockDispatch();
-});
-
+beforeEach(() => useLicensesStore.getState().reset());
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
+function deciding() {
+  let decision: LicenseReportData['unknown'][number]['decision'] = 'pending';
+  return serve({
+    '/api/licenses/report': () => ({
+      ...REPORT,
+      unknown: REPORT.unknown.map(entry => ({ ...entry, decision })),
+    }),
+    '/api/licenses/decide': ({ body }: { body: unknown }) => {
+      decision = (body as { verdict: 'allow' | 'deny' }).verdict;
+      return {};
+    },
+  });
+}
+
 describe('LicensePanel', () => {
-  it('renders report', async () => {
-    await panel();
-    expect(screen.getByTestId('license-counts').textContent).toContain(
-      '2 packages · 1 allow · 0 review · 1 deny · 1 unknown · 1 GPL warnings'
-    );
-    // package table: declared -> normalized -> category -> decision
-    const row = screen.getByTestId('license-binutils');
-    expect(row.textContent).toContain('GPL-3.0');
-    expect(row.textContent).toContain('GPL-3.0-only');
-    expect(row.textContent).toContain('strong-copyleft');
-    // GPL warnings + dual options + pending unknowns sections
-    expect(screen.getByLabelText('gpl warnings').textContent).toContain('replace or pin');
-    expect(screen.getByLabelText('dual licenses').textContent).toContain('MIT OR Apache-2.0');
-    expect(screen.getByLabelText('pending unknowns').textContent).toContain('LicenseRef-Mystery');
-  });
-
-  it('decides unknown', async () => {
-    await panel();
-    fireEvent.click(screen.getByRole('button', { name: 'allow left-pad@1.3.0' }));
-    const row = await vi.waitFor(() => {
-      const el = screen.getByTestId('unknown-left-pad@1.3.0');
-      if (el.getAttribute('data-decision') !== 'allow') throw new Error('not decided yet');
-      return el;
-    });
-    expect(row.textContent).toContain('decided: allow');
-    const post = fetchMock.mock.calls.find(c => String(c[0]).includes('/api/licenses/decide'));
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
-      licenseId: 'left-pad@1.3.0',
-      verdict: 'allow',
-    });
-  });
-
-  it('locks hard deny', async () => {
-    await panel();
-    const row = screen.getByTestId('license-binutils');
-    expect(row.getAttribute('data-decision')).toBe('deny');
-    expect(row.textContent).toContain('locked: hard matrix deny cannot be allowed');
-    // no allow control exists for matrix rows — only unknowns have buttons
-    expect(screen.queryByRole('button', { name: /allow binutils/ })).toBeNull();
-  });
-
-  it('verdict banner', async () => {
-    await panel();
-    const verdict = screen.getByTestId('license-verdict');
-    expect(verdict.textContent).toContain('Verdict: deny');
-    expect(verdict.className).toContain('text-danger');
-  });
-
-  it('gates approve', async () => {
-    await panel();
-    // deny row + pending unknown both block
-    const blocked = useLicensesStore.getState();
-    expect(blocked.clear).toBe(false);
-    expect(blocked.blockers).toHaveLength(2);
-    // deciding the unknown (through the UI) leaves only the hard deny outstanding
-    fireEvent.click(screen.getByRole('button', { name: 'deny left-pad@1.3.0' }));
-    await vi.waitFor(() => {
-      expect(useLicensesStore.getState().blockers).toEqual([
-        'hard matrix deny: binutils — GPL-3.0-only cannot be allowed',
-      ]);
-      expect(useLicensesStore.getState().clear).toBe(false);
-    });
-  });
-});
-
-describe('LicensePanel plumbing', () => {
-  it('surfaces a failed report fetch inline', async () => {
-    fetchMock.mockImplementation(async () => ({
-      ok: false,
-      status: 500,
-      json: async () => ({ message: 'license scan failed' }),
-    }));
+  it('gives the verdict, and the reason for each package', async () => {
+    deciding();
     render(<LicensePanel />);
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('license scan failed');
+    expect((await screen.findByTestId('license-verdict')).textContent).toBe(
+      'Not allowed. 2 packages checked: 1 allowed, 0 to look at, 1 not allowed.'
+    );
+    const denied = screen.getByTestId('license-binutils').textContent;
+    expect(denied).toContain('GPL-3.0-only (declared GPL-3.0)');
+    expect(denied).toContain('target license excludes strong copyleft');
+  });
+
+  it('never offers to allow a denied licence', async () => {
+    deciding();
+    render(<LicensePanel />);
+    await screen.findByTestId('license-binutils');
+    expect(screen.queryByRole('button', { name: /binutils/ })).toBeNull();
+  });
+
+  it('records a decision and leaves only the hard deny blocking', async () => {
+    const server = deciding();
+    render(<LicensePanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Allow left-pad@1.3.0' }));
+    expect(useLicensesStore.getState().blockers).toHaveLength(2);
+    expect(await screen.findByText('You allowed this')).toBeTruthy();
+    expect(server.sent('/api/licenses/decide')).toEqual([
+      { licenseId: 'left-pad@1.3.0', verdict: 'allow' },
+    ]);
+    await waitFor(() =>
+      expect(useLicensesStore.getState()).toMatchObject({
+        clear: false,
+        blockers: ['binutils uses GPL-3.0-only, which is not allowed'],
+      })
+    );
+  });
+
+  it('says when the report could not be read', async () => {
+    serve({ '/api/licenses/report': new Refusal(500, 'license scan failed') });
+    render(<LicensePanel />);
+    expect((await screen.findByRole('alert')).textContent).toContain('license scan failed');
+  });
+
+  it('is read-only for a finished run', () => {
+    render(<LicenseView report={REPORT} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.getByText('Never decided')).toBeTruthy();
+  });
+
+  it('names a copyleft package once, in plain words', () => {
+    const row = {
+      ...REPORT.rows[0]!,
+      package: 'inquirer',
+      decision: 'review' as const,
+      reason: 'gpl-warning: replace or pin an MIT-licensed fork',
+    };
+    render(<LicenseView report={{ ...REPORT, rows: [row] }} />);
+    expect(screen.queryByText(/gpl-warning|pin an MIT/)).toBeNull();
+    expect(screen.getByTestId('gpl-inquirer')).toHaveTextContent(
+      'inquirer uses GPL-3.0. Its terms can reach the whole combined project, so RepoSplice stops here.'
+    );
   });
 });

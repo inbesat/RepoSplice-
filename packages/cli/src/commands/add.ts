@@ -31,6 +31,9 @@ export interface SourceSelection {
   paths: string[];
   /** The pinned ref for a remote source (feeds P-181 provenance). Absent for local. */
   ref?: string;
+  kind?: 'local' | 'github';
+  /** Commit seen when the user selected the files. */
+  expectedCommit?: string;
 }
 
 /** What the command is given on top of the globals. */
@@ -73,6 +76,11 @@ export function looksRemote(source: string): boolean {
     return false;
   }
   return /^[\w.-]+\/[\w.-]+$/.test(source) && !source.includes('.git/');
+}
+
+/** Full Git object IDs are checked out after cloning. */
+export function isFullCommit(ref: string | undefined): boolean {
+  return ref !== undefined && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(ref);
 }
 
 /** Does an existing selection already cover this source/ref and ALL these paths? */

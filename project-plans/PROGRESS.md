@@ -1,10 +1,69 @@
-**Current Phase:** P-256 Testing - E2E Web (Wave 2, Epic 13) - NEXT (P-255 delivered its executable remainder; its two merge-dependent ids stay blocked on P-192 - ADR-179)
-**Current Phase:** P-332 - Corpus expansion process (inbesat lane) - NEXT
+**Merge gate:** P-192 has a two-source Node merge driver that the CLI and local dashboard share. Approval, rejection and the artifact endpoints are live (ADR-182). P-256 still needs its browser CI gate against the real server.
+**Eval status:** P-332 contributor validation is implemented (ADR-141). P-327 still needs the provider-backed corpus run and human ratings before the research gate can close (ADR-135).
 ## repo-stitcher: Live Phase Status Dashboard
 
 **Version:** 1.0.0
 **Status:** Updated every session
-**Last Updated:** 2026-10-25
+**Last Updated:** 2026-12-23
+
+### Review gate and dashboard rebuild (2026-12-23)
+
+- A merge now stops at a proposal. A person approves, leaves a file out, asks for a change, or discards it before anything is published (ADR-182). `stitch merge --prompt` and the dashboard run the feature agent.
+- The dashboard was rebuilt around one run: Source, Files, Run, Review, Result, plus History and Settings (ADR-183).
+- `stitch_merge` runs over MCP. A standard MCP client merged two local repositories and received the output folder.
+- Checked by hand with Docker: approve, discard, leave a file out and retest, cancel, a dependency conflict and its resolution, a blocked install, an npm install inside the container, and a licence stop (ADR-184).
+- The feature agent was driven by a local stand-in model. A run with a real provider, a private GitHub repository, and the P-327 evaluation remain open.
+
+### Prompt-to-feature baseline RF-00 (2026-11-29)
+
+- Pinned the public `ansi-regex` base and `strip-ansi` donor for the first feature transfer. The [acceptance task](../eval/feature-transfer/README.md) records the prompt, exact commits, versions, declared licenses, sandbox budget, and replay commands.
+- The behavioral oracle fails on the untouched base because the named export is missing. It passes against a scratch control that connects the real donor code to the pinned base. Neither source was modified. The original base tag failed its own lint command, so the final base pin includes the upstream indentation fix.
+- `bun run build:all`, `bun run typecheck`, `bun run lint`, and `bun run check:contracts` passed. The dashboard returned HTTP 200 for health and the Sources page. ADR-181 documents the earlier WebSocket compatibility repair and authorizes the refreshed frozen hash.
+- Reuse candidates for later phases include the provider registry and tool loop in `packages/core/src/ai`, proposal and approval tools in `packages/core/src/agent`, the queued driver and Docker verifier in `packages/cli/src/commands`, and the browser workspace routes. Prompt planning and approved application still need production wiring. The GitHub create helper, runtime images, provenance output, and SQLite lease implementation are existing building blocks.
+
+### Local dashboard merge (2026-11-29)
+
+- The browser keeps its source choices, file selections, and last merge result when the tab reloads. The selection page renders checked files from that saved state.
+- The merge driver checks out the commit selected by the user. A later change to a source branch leaves the saved merge inputs intact while Git can still retrieve the selected commit.
+- The browser used the built CLI and Docker to publish a child from two local Node repositories after one source advanced. Both source histories, all seven file checksums, and the CycloneDX SBOM were verified. The job API reported the published output.
+- The merge page opens the shared WebSocket in a fresh tab and receives progress from the CLI hub. It deduplicates frames that carry an ID. Chromium observed sandbox progress, reopened the result after reload, and verified the completed job through the API.
+- The repository's Node sandbox image was built locally and verified to provide Node 22, npm, and Bun. Build and configuration commands are in [TESTING.md](../TESTING.md).
+
+### Real Node repository trial (2026-11-24)
+
+The built Windows CLI ran three pinned public pairs from `eval/corpus/pairs.json` with both complete source trees selected. Docker dependency downloads were enabled in the disposable trial config. Merge times exclude cloning and selection. All three reached dependency preparation and left the requested output directory absent on failure.
+
+| Pair | Merge time | Observed result |
+| --- | ---: | --- |
+| Axios v1.7.7 + Ky v1.7.2 | 34.5 s | Dependency conflict between TypeScript `^4.9.5` and `^5.5.4`. The corpus labels this pair `clean`. |
+| Express 4.21.0 + Fastify v4.26.2 | 49.4 s | Both packages declare test scripts but lack `scripts.build`, which the CLI currently requires from at least one parent. |
+| Axios v1.7.7 + Axios v1.6.8 | 51.1 s | `bun install` rejected the duplicate `axios` workspace name in Docker. A traced rerun confirmed the installer error. |
+
+The CLI now names conflicting packages and ranges, explains the missing build-script requirement, and points to `--trace` for installer output. A rerun of each pair confirmed the new diagnostic, expected exit code, and absence of a published child. Manual time savings, independent usability feedback, and the P-327 provider-backed evaluation remain unmeasured.
+
+### Production CLI merge wiring (2026-11-24)
+
+- `stitch merge` snapshots the recorded source trees, preserves selected Git history, checks dependency and parent license decisions, and verifies the staged child in Docker before publishing the output. It writes CREDITS, CycloneDX SBOM, checksums, and a Git provenance note. The dry-run finalization gate keeps the requested output directory absent.
+- Windows targeted verification uses Docker Desktop over its named pipe. A temporary authenticated loopback transport bridges Bun HTTP to the pipe and closes after verification.
+- Production coverage currently establishes the deterministic two-parent Node path. Broader ecosystem integration, the AI-assisted merge path, GitHub sandbox fallback through the CLI, durable worker recovery, and real browser merge remain open.
+- The reproducible Docker suite is documented in [TESTING.md](../TESTING.md) and configured for the CLI E2E CI job. The frozen API contract is intact.
+
+### Durable job safety (2026-11-24)
+
+- P-239/P-240 now fence worker writes with claim tokens, renew live leases, and pause expired leases without racing a renewal. A restarted pipeline retries its interrupted stage and keeps earlier completed stages. The SQLite smoke test reopened a real Bun database and confirmed that an expired worker could no longer settle the reclaimed job.
+- Production CLI merges record their lifecycle and stage snapshots in the project database. The served `/api/jobs` endpoint reads that history. Durable scratch reconstruction and automatic replay through the CLI or dashboard remain open (ADR-180).
+- Verification on Windows passed 3,047 monorepo tests with one skip, 65 focused backend tests, and all five CLI end-to-end tests with the Docker case enabled. That case compared SHA-256 checksums, checked Git history, verified reuse on a repeated merge, required a failing build to publish no child, and reopened the database to check success and failure records. A built-server smoke test validated `/api/jobs` against its response schema and confirmed startup recovery paused an expired claim.
+
+### Maintenance audit (2026-11-24)
+
+- P-193/P-235: Fixed CLI entry-point detection on Windows and web bundle discovery from the built CLI. The port probe releases its listener before startup proceeds. The audit database closes when startup fails or the server stops.
+- P-196: The license command now reports the policy reason for an approved unknown license when the resulting verdict is allow.
+- P-002/P-253: Separated core source declaration emission from test typechecking, included core's type declarations in the CLI check, and corrected the P-255 skip marker so the existing test guard can see it. Removed the invalid empty Bun preload entry. Vitest remains the monorepo test runner.
+- P-210/P-212/P-215/P-224: Refreshed the dashboard layout and source picker. The shell shows the run status and source selection counts from the store. The History page has a route, and users can return to Sources and swap a ready pair.
+- P-332: Added a regression check for malformed repository URLs and invalid SHAs on the opt-in network verification path.
+- The P-252 schemas and generated client exist. The server still needs live source, tree, merge, approval, and artifact endpoints for the browser to complete a merge. The fixture-backed Playwright flows exercise the frontend with intercepted API responses.
+- P-239/P-240 still require safe stale-lease recovery and a real job resume path. P-364 has registry metadata and a publish path. Public registry discovery remains unverified.
+- Local verification includes the production build, the frozen contract, three fixture-backed Chromium flows, and the built Windows CLI serving `/health` and `/history`. The Sources and History routes also loaded in Chromium at 375 px and 1440 px without horizontal overflow. The full monorepo test run did not pass.
 
 ### Completed-phase repair addendum (2026-10-25)
 
@@ -442,7 +501,7 @@ race-free) path containment, and uncooperative eval ports delaying completion.
 - [x] **P-189** Commander + global opts *(2026-10-17)*
 - [x] **P-190** `stitch init` *(2026-10-17)*
 - [x] **P-191** `stitch add <repo> <paths>` *(2026-10-17)*
-- [x] **P-192** `stitch merge` command *(2026-10-17 â€” command module done; nine-handler wiring DEFERRED, decision on record)*
+- [ ] **P-192** `stitch merge` production driver verified locally for two Node repositories. Broader merge integration remains open.
 - [x] **P-193** `stitch serve` (elysia) *(2026-10-17)*
 - [x] **P-194** `stitch status` *(2026-10-17)*
 - [x] **P-195** `stitch doctor` *(2026-10-17)*

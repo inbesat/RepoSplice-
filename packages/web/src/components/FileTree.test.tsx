@@ -104,10 +104,10 @@ describe('P-213 file tree', () => {
     const counts = await screen.findByTestId('tree-counts');
     // 3 files; the size shown is the SELECTION's size (the merge-relevant
     // number) — nothing selected → 0 B.
-    expect(counts.textContent).toContain('3 files, 0 selected, 0 B');
+    expect(counts.textContent).toContain('0 of 3 files selected, 0 B');
     // Folder select flips the selected count and bytes.
     fireEvent.click(screen.getByRole('checkbox', { name: 'src' }));
-    expect(counts.textContent).toContain('3 files, 2 selected, 1 KB');
+    expect(counts.textContent).toContain('2 of 3 files selected, 1 KB');
   });
 
   it('error surface', async () => {

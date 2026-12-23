@@ -1,41 +1,37 @@
-// P-217 — one file's diff pane: header (path, kind, ± counts, copy, raw) +
-// the diff body via react-diff-viewer-continued (installed dep — unified and
-// split views, line numbers, ±/ctx coloring through P-209 token vars from
-// index.css).
+// P-217: one file of the proposal, as a diff or as the whole new file.
 
-import ReactDiffViewer, { type ReactDiffViewerStylesOverride } from 'react-diff-viewer-continued';
-import { useEffect, useState, type JSX } from 'react';
-import { Check, Copy, Eye } from 'lucide-react';
-import type { ProposedDiffFile } from '../hooks/useProposedDiff.js';
+import ReactDiffViewer, {
+  type ReactDiffViewerStylesOverride,
+  type ReactDiffViewerStylesVariables,
+} from 'react-diff-viewer-continued';
+import { useState, type JSX } from 'react';
+import type { ProposedFile } from '../api/merge.js';
+import { CodeView } from './CodeView.js';
+import { CopyButton } from './kit.js';
 
-const KIND_LABEL: Record<ProposedDiffFile['kind'], string> = {
-  add: 'added',
-  modify: 'modified',
+export const KIND_LABEL: Readonly<Record<ProposedFile['kind'], string>> = {
+  add: 'new',
+  modify: 'changed',
   delete: 'deleted',
 };
 
-const SHIKI_LANGS: Record<string, string> = {
-  ts: 'typescript',
-  tsx: 'typescript',
-  js: 'javascript',
-  jsx: 'javascript',
-  json: 'json',
-  md: 'markdown',
-  css: 'css',
-  html: 'html',
-};
-
-/** CRLF→LF always; when ignoring whitespace, collapse runs + trim lines. */
+/** CRLF to LF always; when ignoring whitespace, collapse runs and trim lines. */
 export function normalizeText(text: string, ignoreWs: boolean): string {
   const lines = text.split(/\r?\n/);
   if (!ignoreWs) return lines.join('\n');
   return lines.map(line => line.replace(/[\t ]+/g, ' ').trim()).join('\n');
 }
 
+/** The final newline ends the last line. It does not start another one. */
+function linesOf(text: string): string[] {
+  if (text === '') return [];
+  return (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
+}
+
 /** LCS change counts (2000-line cap; symmetric-difference fallback above). */
 export function countChanges(oldText: string, newText: string): { added: number; deleted: number } {
-  const a = oldText.split('\n');
-  const b = newText.split('\n');
+  const a = linesOf(oldText);
+  const b = linesOf(newText);
   const CAP = 2000;
   if (a.length > CAP || b.length > CAP) {
     const setA = new Set(a);
@@ -65,108 +61,114 @@ export function countChanges(oldText: string, newText: string): { added: number;
   return { added: n - lcs, deleted: m - lcs };
 }
 
-const DIFF_STYLES: ReactDiffViewerStylesOverride = {
-  diffAdded: { color: 'var(--success)' },
-  diffRemoved: { color: 'var(--danger)' },
+const tint = (role: string, amount: number): string =>
+  `color-mix(in srgb, var(--${role}) ${amount}%, var(--surface))`;
+
+/** The library's own light and dark palettes are replaced by our tokens, which switch themselves. */
+const VARIABLES: ReactDiffViewerStylesVariables = {
+  diffViewerBackground: 'var(--surface)',
+  diffViewerColor: 'var(--text)',
+  addedBackground: tint('success', 12),
+  addedColor: 'var(--text)',
+  removedBackground: tint('danger', 12),
+  removedColor: 'var(--text)',
+  changedBackground: tint('warning', 12),
+  wordAddedBackground: tint('success', 28),
+  wordRemovedBackground: tint('danger', 28),
+  addedGutterBackground: tint('success', 20),
+  removedGutterBackground: tint('danger', 20),
+  gutterBackground: 'var(--bg)',
+  gutterBackgroundDark: 'var(--bg)',
+  highlightBackground: 'var(--bg)',
+  highlightGutterBackground: 'var(--bg)',
+  codeFoldGutterBackground: 'var(--bg)',
+  codeFoldBackground: 'var(--bg)',
+  emptyLineBackground: 'var(--bg)',
+  gutterColor: 'var(--text)',
+  addedGutterColor: 'var(--text)',
+  removedGutterColor: 'var(--text)',
+  codeFoldContentColor: 'var(--text)',
 };
 
-interface DiffHunkProps {
-  readonly file: ProposedDiffFile;
-  readonly splitView: boolean;
-  readonly ignoreWs: boolean;
+const mono = { fontFamily: 'var(--font-mono-stack)', fontSize: '0.8125rem' };
+
+function stylesFor(splitView: boolean): ReactDiffViewerStylesOverride {
+  return {
+    variables: { light: VARIABLES, dark: VARIABLES },
+    diffContainer: { minWidth: splitView ? '46rem' : '20rem' },
+    contentText: mono,
+    lineNumber: { ...mono, opacity: 1 },
+  };
 }
 
-export function DiffHunk({ file, splitView, ignoreWs }: DiffHunkProps): JSX.Element {
+export function DiffHunk({
+  file,
+  splitView,
+  ignoreWs,
+}: {
+  readonly file: ProposedFile;
+  readonly splitView: boolean;
+  readonly ignoreWs: boolean;
+}): JSX.Element {
+  const [whole, setWhole] = useState(false);
   const oldText = normalizeText(file.oldText ?? '', ignoreWs);
   const newText = normalizeText(file.newText ?? '', ignoreWs);
   const { added, deleted } = countChanges(oldText, newText);
-  const rawText = file.newText ?? file.oldText ?? '';
-
-  const [copied, setCopied] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
-  const [lang, setLang] = useState<string | null>(null);
-  const [highlighted, setHighlighted] = useState<string | null>(null);
-
-  // Lazy-load shiki only when a raw view opens (heavy highlighter stays out
-  // of the diff grid and out of tests); any failure falls back to plain text.
-  useEffect(() => {
-    if (!showRaw || lang === null || highlighted !== null) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const { createHighlighter } = await import('shiki');
-        const highlighter = await createHighlighter({
-          themes: ['github-dark'],
-          langs: [lang],
-        });
-        if (!cancelled)
-          setHighlighted(highlighter.codeToHtml(rawText, { lang, theme: 'github-dark' }));
-      } catch {
-        if (!cancelled) setHighlighted(null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [showRaw, lang, highlighted, rawText]);
-
-  const copyHunk = (): void => {
-    setCopied(true);
-    void navigator.clipboard?.writeText(rawText).catch(() => undefined);
-  };
-
-  const viewRaw = (): void => {
-    const next = !showRaw;
-    setShowRaw(next);
-    if (next && lang === null && highlighted === null) {
-      const ext = file.path.split('.').pop() ?? '';
-      setLang(SHIKI_LANGS[ext] ?? null);
-    }
-  };
+  const readable = file.omitted !== true;
 
   return (
-    <article data-testid={`diff-${file.path}`} className="space-y-2">
-      <header className="flex items-center gap-3">
-        <h3 className="text-body font-semibold">{file.path}</h3>
-        <span className="text-caption text-muted">{KIND_LABEL[file.kind]}</span>
-        <span className="text-caption text-success">+{added}</span>
-        <span className="text-caption text-danger">-{deleted}</span>
-        <button
-          type="button"
-          onClick={copyHunk}
-          className="ml-auto flex items-center gap-1 text-caption text-muted hover:text-text"
-          data-testid={`copy-${file.path}`}
-        >
-          {copied ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
-          {copied ? ' Copied' : ' Copy hunk'}
-        </button>
-        <button
-          type="button"
-          onClick={viewRaw}
-          aria-expanded={showRaw}
-          className="flex items-center gap-1 text-caption text-muted hover:text-text"
-        >
-          <Eye size={14} aria-hidden /> View raw
-        </button>
+    <article data-testid={`diff-${file.path}`} className="pane">
+      <header className="border-border flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-3 py-2">
+        <h2 className="path font-semibold">{file.path}</h2>
+        <span className="hint">{KIND_LABEL[file.kind]}</span>
+        {readable && (
+          <span className="hint">
+            {added} added, {deleted} removed
+          </span>
+        )}
+        {readable && file.newText !== undefined && (
+          <div className="ms-auto flex flex-wrap items-center gap-2">
+            {file.kind === 'modify' && (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-pressed={whole}
+                onClick={() => setWhole(value => !value)}
+              >
+                Whole file
+              </button>
+            )}
+            <CopyButton text={file.newText} label="Copy file" />
+          </div>
+        )}
       </header>
-      {showRaw ? (
-        highlighted !== null ? (
-          // shiki output is trusted, self-generated HTML (no user input).
-          <div dangerouslySetInnerHTML={{ __html: highlighted }} />
-        ) : (
-          <pre className="whitespace-pre-wrap text-caption text-muted">{rawText}</pre>
-        )
+      {!readable ? (
+        <p className="pane-body text-muted">
+          This file is too large to show, or it is not text. It is still part of the proposal.
+        </p>
+      ) : whole ? (
+        <div className="pane-body">
+          <CodeView path={file.path} text={file.newText ?? ''} />
+        </div>
+      ) : added + deleted === 0 ? (
+        <p className="pane-body text-muted">
+          {ignoreWs ? 'Only spaces and tabs changed in this file.' : 'This file is empty.'}
+        </p>
       ) : (
-        <ReactDiffViewer
-          oldValue={oldText}
-          newValue={newText}
-          splitView={splitView}
-          hideLineNumbers={false}
-          useDarkTheme={false}
-          styles={DIFF_STYLES}
-          leftTitle={file.path}
-          rightTitle={file.path}
-        />
+        <div
+          className="stitch-scroll max-h-[70dvh] overflow-auto"
+          role="region"
+          aria-label={`Changes in ${file.path}`}
+          tabIndex={0}
+        >
+          <ReactDiffViewer
+            oldValue={oldText}
+            newValue={newText}
+            splitView={splitView}
+            hideSummary
+            styles={stylesFor(splitView)}
+          />
+        </div>
       )}
     </article>
   );

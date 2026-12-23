@@ -86,16 +86,18 @@ export const STITCH_MERGE_INPUT_SCHEMA: ToolInputSchema = {
     paths_a: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Repository-A paths to take. Omit to take the whole repository.',
+      description: 'Repository-A files or folders to take. Omit to take the whole repository.',
     },
     paths_b: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Repository-B paths to take. Omit to take the whole repository.',
+      description: 'Repository-B files or folders to take. Omit to take the whole repository.',
     },
     options: {
       type: 'object',
-      description: 'Merge options (output directory, dry run, policy overrides). Passed through.',
+      description:
+        'output_dir (a new folder for the result) and offline (true to block network use). ' +
+        'Anything else is refused.',
     },
     progress_token: {
       type: ['string', 'number'],
@@ -231,32 +233,25 @@ export function unavailableMergePorts(reason: StitchError): MergePorts {
   };
 }
 
-/**
- * Assemble the real job ports from the core public barrel.
- *
- * The barrel exports `runPipeline`, but that is a composition contract: its
- * `handlers` map must be supplied by the driver, and the job queue that owns
- * that wiring (P-239) plus `jobs/cancel.ts` and `jobs/types.ts` are not
- * re-exported. A driver outside core therefore cannot start a merge, so this
- * returns ports that refuse with the reason rather than pretending to work.
- */
-export async function loadMergePorts(): Promise<MergePorts> {
-  let barrel: Record<string, unknown>;
+/** Loads the runner that owns the merge pipeline. */
+export type LoadMergeRunner = () => Promise<Omit<MergePorts, 'notify'>>;
+
+const loadRunner: LoadMergeRunner = async () => {
+  const { createMergeJobRunner } = await import('@repo-stitcher/cli/merge-jobs');
+  return createMergeJobRunner();
+};
+
+/** The real job ports, or ports that refuse with the reason they are missing. */
+export async function loadMergePorts(
+  load: LoadMergeRunner = loadRunner,
+  notify: MergePorts['notify'] = () => undefined
+): Promise<MergePorts> {
   try {
-    barrel = (await import('@repo-stitcher/core')) as unknown as Record<string, unknown>;
+    const runner = await load();
+    return { ...runner, notify };
   } catch (cause) {
     return unavailableMergePorts(
-      configError('mcp.core', `the core barrel could not be loaded: ${messageOf(cause)}`)
+      configError('mcp.merge', `the merge runner could not be loaded: ${messageOf(cause)}`)
     );
   }
-  if (typeof barrel['runPipeline'] !== 'function') {
-    return unavailableMergePorts(configError('mcp.core', 'the core barrel is missing runPipeline'));
-  }
-  return unavailableMergePorts(
-    configError(
-      'mcp.core',
-      'the core barrel exports runPipeline but no job API: the job queue (P-239) and the merge ' +
-        'stage handlers stay inside core, so stitch_merge cannot start a merge job yet (ADR-168)'
-    )
-  );
 }

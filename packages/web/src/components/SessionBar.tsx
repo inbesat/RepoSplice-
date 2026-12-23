@@ -1,104 +1,110 @@
-// P-230 — export/import buttons for the session bundle.
-//
-// Export downloads the server bundle as stitch-session.json (Blob + programmatic
-// anchor). Import reads a .json file, coerces + POSTs it, restores the client
-// stores, then routes to Select (the stepper unlocks on landing, P-210). Warnings
-// from the server (refs that no longer resolve) render as P-228 warning Alerts —
-// a mismatch never fails the import.
+// P-230: save the current setup to a file, or open a saved one.
 
 import { useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import type { JSX } from 'react';
 import { useNavigate } from 'react-router';
-import { Alert } from './Alert.js';
 import { applyBundle, coerceBundle, exportSession, importSession } from '../api/session.js';
+import { messageOf } from '../hooks/useRemote.js';
+import { useSourcesStore } from '../store/selection.js';
+import { Notice } from './kit.js';
 
 export function SessionBar(): JSX.Element {
   const navigate = useNavigate();
-  const fileInput = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const empty = useSourcesStore(
+    state => state.sourcesA.length === 0 && state.sourcesB.length === 0
+  );
   const [warnings, setWarnings] = useState<readonly string[]>([]);
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const handleExport = (): void => {
+  const save = async (): Promise<void> => {
     setFailure('');
-    void exportSession()
-      .then(bundle => {
-        // jsdom lacks URL.createObjectURL; exported bundles are still fetchable
-        // from the panel — the guard keeps the page alive in test/SSR-like hosts.
-        if (typeof URL.createObjectURL !== 'function')
-          throw new Error('downloads unavailable in this host');
-        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = 'stitch-session.json';
-        anchor.click();
-        URL.revokeObjectURL(url);
-      })
-      .catch((error: unknown) =>
-        setFailure(error instanceof Error ? error.message : String(error))
+    try {
+      const bundle = await exportSession();
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
       );
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'reposplice-setup.json';
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (cause) {
+      setFailure(`The setup was not saved. ${messageOf(cause)}`);
+    }
   };
 
-  const handleImport = async (file: File): Promise<void> => {
+  const open = async (file: File): Promise<void> => {
     setWarnings([]);
     setFailure('');
     setBusy(true);
     try {
       const bundle = coerceBundle(JSON.parse(await file.text()));
-      const { warnings: serverWarnings } = await importSession(bundle);
-      applyBundle(bundle);
-      setWarnings(serverWarnings);
-      navigate('/select');
-    } catch (error) {
-      setFailure(error instanceof Error ? error.message : String(error));
+      const restored = await importSession(bundle);
+      // The server's records are used, because a repository's id differs between computers.
+      applyBundle({ sources: restored.sources, selection: bundle.selection });
+      if (restored.warnings.length === 0) navigate('/select');
+      else setWarnings(restored.warnings);
+    } catch (cause) {
+      setFailure(
+        cause instanceof SyntaxError
+          ? 'That file is not a saved setup. Choose a .json file made with "Save this setup".'
+          : `The setup was not opened. ${messageOf(cause)}`
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const onFilePicked = (event: ChangeEvent<HTMLInputElement>): void => {
+  const picked = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (file !== undefined) void handleImport(file);
+    if (file !== undefined) void open(file);
   };
 
   return (
-    <div
-      aria-label="session export import"
-      className="border-border flex flex-wrap items-center gap-2 rounded border p-2"
-    >
-      <button
-        type="button"
-        className="text-primary flex min-h-11 items-center px-2 text-sm underline"
-        onClick={handleExport}
-      >
-        Export
-      </button>
-      <button
-        type="button"
-        className="text-primary flex min-h-11 items-center px-2 text-sm underline"
-        disabled={busy}
-        aria-busy={busy}
-        onClick={() => fileInput.current?.click()}
-      >
-        Import
-      </button>
+    <div role="group" aria-label="Saved setups" className="min-w-0">
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          aria-busy={busy}
+          onClick={() => input.current?.click()}
+        >
+          {busy ? 'Opening…' : 'Open a saved setup'}
+        </button>
+        <button type="button" className="btn" disabled={empty} onClick={() => void save()}>
+          Save this setup
+        </button>
+      </div>
       <input
-        ref={fileInput}
+        ref={input}
         type="file"
         accept=".json,application/json"
-        className="hidden"
-        aria-label="import session"
-        onChange={onFilePicked}
+        hidden
+        aria-label="Saved setup file"
+        onChange={picked}
       />
-      {warnings.map(warning => (
-        <Alert key={warning} severity="warning">
-          {warning}
-        </Alert>
-      ))}
-      {failure !== '' && <Alert severity="error">✘ {failure}</Alert>}
+      {warnings.length > 0 && (
+        <div className="mt-3">
+          <Notice tone="warning">
+            <p>Some of the setup could not be restored:</p>
+            <ul className="list-disc ps-5">
+              {warnings.map(warning => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          </Notice>
+        </div>
+      )}
+      {failure !== '' && (
+        <div className="mt-3">
+          <Notice tone="danger">{failure}</Notice>
+        </div>
+      )}
     </div>
   );
 }

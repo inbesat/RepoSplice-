@@ -8,18 +8,19 @@ Two status notes before you start — both are load-bearing, not caveats:
 
 - the registry entry is **`not submitted`** (P-364), so `mcp install
   repo-stitcher` does not exist yet and you install from this checkout instead;
-- `stitch_merge` reports a named refusal today because the core job API it
-  needs is not exported yet (ADR-168). Everything else in this document runs.
+- `stitch_merge` writes the finished repository without a review step, because a
+  host has nobody to ask. It therefore refuses a feature request. Use the
+  dashboard or `stitch merge --prompt` for one.
 
 ## Prerequisites
 
 | Requirement | Version / note |
 |---|---|
-| Bun | `>= 1.1.0` (runs the server: `bun run --filter @repo-stitcher/mcp server`) |
+| Bun | `>= 1.1.0` (runs the server: `bun packages/mcp/src/index.ts`) |
 | Node | `>= 20.0.0` |
 | This checkout | cloned and installed once with `bun install` |
 | `git` | on `PATH`; `stitch_select_files` shells out to it for the file tree and last-commit data |
-| Docker | optional; only `run_sandbox_build` needs it, and that tool reports its own availability |
+| Docker | needed by `stitch_merge` and `run_sandbox_build`, which build and test inside a container |
 | An MCP host | Claude Code, OpenCode or Cursor — see [Host-Specific Notes](#host-specific-notes) |
 
 ## Installation
@@ -31,10 +32,10 @@ the commands recorded in [MCP_COMPAT.md](MCP_COMPAT.md) and derived into
 
 ```bash
 # Claude Code (stdio)
-claude mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server
+claude mcp add repo-stitcher -- bun packages/mcp/src/index.ts
 
 # OpenCode (HTTP)
-opencode mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server --http
+opencode mcp add repo-stitcher -- bun packages/mcp/src/index.ts --http
 
 # Cursor: add packages/mcp/src/index.ts as a stdio MCP server in settings
 ```
@@ -43,7 +44,7 @@ Run it without a host to check it starts:
 
 ```bash
 bun install
-bun run mcp:server            # stdio, LSP Content-Length framing
+bun run mcp:server            # stdio, one JSON message per line
 bun run mcp:server -- --http  # HTTP on 127.0.0.1:3435, path /mcp
 ```
 
@@ -76,10 +77,8 @@ A complete config looks like this:
 - `confidence.auto_approve_threshold` — `0`–`100`, default `75`; an
   out-of-range value is refused, never clamped.
 
-Three sections are required before a merge-capable tool can act: `github`,
-a provider key, and `sandbox`. A missing one is reported by field
-(`github`, `ai.provider`, `sandbox`) rather than silently ignored. Secrets are
-redacted before anything is logged.
+A merge of two local repositories needs none of these. Private GitHub
+repositories need `github`. Secrets are redacted before anything is logged.
 
 ## Example Session
 
@@ -126,6 +125,7 @@ selected in step 1, and an optional `progress_token`:
     "repo_b": "https://github.com/owner/repo-b.git",
     "paths_a": ["src/auth"],
     "paths_b": ["src/dashboard"],
+    "options": { "output_dir": "combined" },
     "progress_token": "merge-1"
   }
 }
@@ -133,10 +133,9 @@ selected in step 1, and an optional `progress_token`:
 
 It returns `{ "job_id": "..." }` immediately.
 
-> **Today this step reports a refusal** on `mcp.core` naming the missing core
-> job API: the rules that decide which core modules to wire for a merge live
-> inside core, and the public barrel does not export them yet (ADR-168). The
-> tool is registered and callable so the reason is visible instead of hidden.
+`options` takes `output_dir` (a folder that does not exist yet, `stitch-out` by
+default) and `offline`. Any other option is refused. Each repository's root
+`package.json` comes along even when `paths_a` or `paths_b` leaves it out.
 
 **3. Monitor** — with a `progress_token` the host receives
 `notifications/progress` frames while the job runs (see [Progress
@@ -146,13 +145,12 @@ Streaming](#progress-streaming)). Polling works everywhere:
 { "name": "stitch_job_status", "arguments": { "job_id": "<job_id>" } }
 ```
 
-The reply is `{ "status": "...", "progress": { "completed": 0, "total": 100 }, "result": ... }`
+The reply is `{ "status": "...", "progress": { "completed": 0, "total": 9 }, "result": ... }`
 with `status` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`.
 `stitch_cancel_job` takes the same `job_id` to stop a run.
 
-**4. Result** — the child repository is written where the merge options point
-(`options` is passed through from the request), and `stitch_job_status` carries
-the outcome in `result` once `status` is `succeeded`.
+**4. Result** — once `status` is `succeeded`, `result.output_dir` is the full path
+of the new repository. A failed merge writes nothing there.
 
 ## Tool Reference
 
@@ -198,7 +196,8 @@ receives one `notifications/progress` frame per job snapshot:
 
 | Symptom | Cause and fix |
 |---|---|
-| `mcp.core` refusal from `stitch_merge` | expected today: the core job API is not exported yet (ADR-168). Every other tool still works. |
+| refusal on `options.output_dir` | the folder already exists. Name a new one. |
+| refusal on `options.prompt` | a feature request needs a person to review it. Use the dashboard or `stitch merge --prompt`. |
 | refusal on `github` | the config has no `github.token` and no `github.appId` + `privateKeyPath`. |
 | refusal on `ai.provider` | no provider section with an `apiKey`, and none of `OPENROUTER_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` is set. |
 | refusal on `sandbox` | the config has no `sandbox` section. |
@@ -232,7 +231,7 @@ The quirks most likely to need a workaround, all listed as risks to confirm in
 [MCP_COMPAT.md](MCP_COMPAT.md): transport preference (a launch flag, never a code
 change), progress notifications a host may render or ignore (polling is the
 fallback), schema strictness (fixed — all ten schemas are closed), MCP client
-version, and the launch command (`bun run --filter @repo-stitcher/mcp server`,
+version, and the launch command (`bun packages/mcp/src/index.ts`,
 or `packages/mcp/src/index.ts` for a host that resolves the package itself).
 
 ## Privacy and telemetry

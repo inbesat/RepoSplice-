@@ -9,7 +9,7 @@
 // superseded by the sorted-path contract ADR-099 finalized in P-214 (the core
 // P-148 `FileSelection` is built at merge time by P-192/P-216).
 
-import type { RunState } from './run.js';
+import { isOpen, type RunState } from './run.js';
 import { canProceedSourceSelection, type SourceSlot, type SourcesState } from './selection.js';
 
 export const canProceedSources = canProceedSourceSelection;
@@ -24,7 +24,7 @@ export function canProceedSelection(state: {
 
 /** The merge step may start: sources resolved, selections non-empty, not already running. */
 export function canStartMerge(state: SourcesState, run: RunState): boolean {
-  return canProceedSourceSelection(state) && canProceedSelection(state) && run.status !== 'running';
+  return canProceedSourceSelection(state) && canProceedSelection(state) && !isOpen(run.run.phase);
 }
 
 /** Number of checked files in the slot, as a selector for one slot. */

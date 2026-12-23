@@ -1,15 +1,11 @@
-// P-219 — DepsPanel tests on a mocked /api/deps/report + /api/deps/resolve.
-// The approve-gate assertions run against useDepsStore (the flag ReviewPage
-// reads); ReviewPage itself stays untouched except reading the store.
+// P-219: the dependency report, and choosing a version when the two sides disagree.
 
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
 import type { DependencyReport } from '../api/deps.js';
-import { DepsPanel } from './DepsPanel.js';
 import { useDepsStore } from '../store/deps.js';
-
-const fetchMock = vi.fn();
+import { Refusal, serve } from '../test/server.js';
+import { DepsPanel, DepsView } from './DepsPanel.js';
 
 function conflict(extra: {
   package: string;
@@ -50,149 +46,89 @@ function report(conflicts: DependencyReport['conflicts']): DependencyReport {
   };
 }
 
-function mockDispatch(r: DependencyReport | Error): void {
-  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/api/deps/resolve')) {
-      return { ok: true, json: async () => ({}) };
-    }
-    if (r instanceof Error) {
-      return { ok: false, status: 500, json: async () => ({ message: r.message }) };
-    }
-    return { ok: true, json: async () => r };
+const LODASH = conflict({
+  package: 'lodash',
+  severity: 'warning',
+  status: 'needs-attention',
+  suggestedResolution: '^2.0.0',
+});
+const PAD = conflict({ package: 'left-pad', severity: 'error', status: 'needs-attention' });
+
+/** A server that remembers each choice, as the real one does. */
+function choosing(...conflicts: DependencyReport['conflicts'][number][]) {
+  let current = conflicts;
+  return serve({
+    '/api/deps/report': () => report(current),
+    '/api/deps/resolve': ({ body }: { body: unknown }) => {
+      const choice = body as { pkg: string; resolution: string };
+      current = current.map(entry =>
+        entry.package === choice.pkg ? { ...entry, resolution: choice.resolution } : entry
+      );
+      return {};
+    },
   });
 }
 
-const BASE = report([
-  conflict({
-    package: 'lodash',
-    severity: 'warning',
-    status: 'needs-attention',
-    suggestedResolution: '^4.17.21',
-  }),
-]);
-
-beforeEach(() => {
-  useDepsStore.getState().reset();
-  fetchMock.mockReset();
-  vi.stubGlobal('fetch', fetchMock);
-});
-
+beforeEach(() => useDepsStore.getState().reset());
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
 describe('DepsPanel', () => {
-  it('renders conflicts', async () => {
-    mockDispatch(BASE);
+  it('shows what each side asked for, and saves a choice', async () => {
+    const server = choosing(LODASH);
     render(<DepsPanel />);
-    expect(await screen.findByText('Dependencies')).toBeTruthy();
-    expect(screen.getByTestId('deps-counts').textContent).toContain('4 deps');
-    expect(screen.getByTestId('conflict-lodash').textContent).toContain('lodash');
-    expect(screen.getByTestId('conflict-lodash').textContent).toContain('repo-a: ^1.0.0');
-    expect(screen.getByTestId('conflict-lodash').textContent).toContain('warning');
+    const row = within(await screen.findByTestId('conflict-lodash'));
+    expect(screen.getByTestId('deps-counts').textContent).toContain('4 packages');
+    expect(row.getByText('^1.0.0', { selector: '.path' })).toBeTruthy();
+    fireEvent.change(row.getByLabelText('Version of lodash'), { target: { value: '^1.0.0' } });
+    fireEvent.click(row.getByRole('button', { name: 'Use this version' }));
+    expect(await screen.findByText(/installed and tested the next time/)).toBeTruthy();
+    expect(server.sent('/api/deps/resolve')).toEqual([{ pkg: 'lodash', resolution: '^1.0.0' }]);
+    await waitFor(() => expect(screen.queryByLabelText('Version of lodash')).toBeNull());
   });
 
-  it('per row resolve', async () => {
-    mockDispatch(BASE);
+  it('takes every suggestion at once', async () => {
+    const server = choosing(LODASH, { ...LODASH, package: 'axios' });
     render(<DepsPanel />);
-    await screen.findByTestId('conflict-lodash');
-    fireEvent.change(screen.getByLabelText('resolution-lodash'), {
-      target: { value: '^4.17.21' },
+    fireEvent.click(await screen.findByRole('button', { name: 'Use the suggestion for all 2' }));
+    await waitFor(() => expect(server.sent('/api/deps/resolve')).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByRole('combobox')).toBeNull());
+  });
+
+  it('blocks approval until a conflict without a safe version is settled', async () => {
+    choosing(PAD);
+    render(<DepsPanel />);
+    const row = within(await screen.findByTestId('conflict-left-pad'));
+    const button = row.getByRole<HTMLButtonElement>('button', { name: 'Use this version' });
+    expect(button.disabled).toBe(true);
+    await waitFor(() =>
+      expect(useDepsStore.getState()).toMatchObject({
+        resolved: false,
+        blockers: ['choose a version of left-pad'],
+      })
+    );
+    fireEvent.change(row.getByLabelText('Version of left-pad'), { target: { value: '^2.0.0' } });
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(useDepsStore.getState()).toMatchObject({ resolved: true, blockers: [] })
+    );
+  });
+
+  it('says when a choice was not saved', async () => {
+    serve({
+      '/api/deps/report': report([LODASH]),
+      '/api/deps/resolve': new Refusal(409, 'A merge is running'),
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    await screen.findByText(/resolved/);
-    const resolveCall = fetchMock.mock.calls.find(c =>
-      String(c[0]).includes('/api/deps/resolve')
-    ) as [RequestInfo | URL, RequestInit?];
-    expect(JSON.parse(String(resolveCall[1]?.body))).toEqual({
-      package: 'lodash',
-      resolution: '^4.17.21',
-    });
+    render(<DepsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Use this version' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('A merge is running');
   });
 
-  it('resolve all', async () => {
-    mockDispatch(
-      report([
-        conflict({
-          package: 'a',
-          severity: 'warning',
-          status: 'needs-attention',
-          suggestedResolution: '^2.0.0',
-        }),
-        conflict({
-          package: 'b',
-          severity: 'warning',
-          status: 'needs-attention',
-          suggestedResolution: '^3.0.0',
-        }),
-      ])
-    );
-    render(<DepsPanel />);
-    await screen.findByTestId('conflict-a');
-    fireEvent.click(screen.getByRole('button', { name: 'Resolve all' }));
-    await screen.findByText(
-      (_, el) =>
-        el?.textContent === 'resolved ✓' &&
-        el.tagName === 'SPAN' &&
-        el.closest('[data-testid="conflict-b"]') !== null
-    );
-    const resolveCalls = fetchMock.mock.calls.filter(c =>
-      String(c[0]).includes('/api/deps/resolve')
-    );
-    expect(resolveCalls).toHaveLength(2);
-    const bodies = resolveCalls.map(c =>
-      JSON.parse(String((c as [RequestInfo, RequestInit])[1]?.body))
-    );
-    expect(bodies).toEqual(
-      expect.arrayContaining([
-        { package: 'a', resolution: '^2.0.0' },
-        { package: 'b', resolution: '^3.0.0' },
-      ])
-    );
-    expect(useDepsStore.getState().resolved).toBe(true);
-  });
-
-  it('error blocks', async () => {
-    mockDispatch(
-      report([conflict({ package: 'left-pad', severity: 'error', status: 'needs-attention' })])
-    );
-    render(<DepsPanel />);
-    await screen.findByTestId('conflict-left-pad');
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('need manual resolution');
-    expect(useDepsStore.getState().resolved).toBe(false);
-    expect(useDepsStore.getState().blockers).toEqual([
-      'error-level conflict on left-pad needs a manual resolution',
-    ]);
-  });
-
-  it('flags approve gate', async () => {
-    mockDispatch(
-      report([
-        conflict({
-          package: 'left-pad',
-          severity: 'error',
-          status: 'needs-attention',
-          suggestedResolution: '^1.3.0',
-        }),
-      ])
-    );
-    render(<DepsPanel />);
-    await screen.findByTestId('conflict-left-pad');
-    expect(useDepsStore.getState().resolved).toBe(false);
-    fireEvent.change(screen.getByLabelText('resolution-left-pad'), {
-      target: { value: '^1.3.0' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    await screen.findByText(
-      (_, el) =>
-        el?.textContent === 'resolved ✓' &&
-        el.tagName === 'SPAN' &&
-        el.closest('[data-testid="conflict-left-pad"]') !== null
-    );
-    expect(useDepsStore.getState().resolved).toBe(true);
-    expect(useDepsStore.getState().blockers).toEqual([]);
+  it('is read-only for a finished run', () => {
+    render(<DepsView report={report([LODASH])} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByText('No version was chosen')).toBeTruthy();
   });
 });

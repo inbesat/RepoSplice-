@@ -1,34 +1,16 @@
-// P-214 — SelectPage's split A/B view: both trees render, per-slot counts,
-// the Continue-to-Merge gate, and the cross-highlight toggle. Fetches are
-// mocked per source id (the serve endpoint is still a client contract).
+// Choosing files from both repositories.
 
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useFlowStore } from '../store/flow.js';
 import { useSourcesStore } from '../store/selection.js';
+import { DAYKIT, LEDGER } from '../test/fixtures.js';
+import { serve } from '../test/server.js';
 import { SelectPage } from './SelectPage.js';
 
-const SOURCE_A = { id: 'r1', kind: 'local' as const, path: '/tmp/rA', status: 'ready' as const };
-const SOURCE_B = { id: 'r2', kind: 'local' as const, path: '/tmp/rB', status: 'ready' as const };
+const file = (path: string) => ({ path, type: 'file', size: 100 });
 
-/** Per-slot fixtures: one root file unique to each, plus a SHARED path. */
-const ENTRIES_A = [
-  { path: 'alpha.md', type: 'file', size: 100 },
-  { path: 'README.md', type: 'file', size: 1024 },
-];
-const ENTRIES_B = [
-  { path: 'beta.md', type: 'file', size: 200 },
-  { path: 'README.md', type: 'file', size: 2048 },
-];
-
-const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
-  const url = String(input);
-  const entries = url.includes('/r1/') ? ENTRIES_A : ENTRIES_B;
-  return { ok: true, json: async () => ({ entries }) } as Response;
-});
-
-function renderPage(): void {
+function open(): void {
   render(
     <MemoryRouter>
       <SelectPage />
@@ -36,59 +18,48 @@ function renderPage(): void {
   );
 }
 
-const paneA = (): ReturnType<typeof within> => within(screen.getByLabelText('repo A tree'));
-const paneB = (): ReturnType<typeof within> => within(screen.getByLabelText('repo B tree'));
+const pane = (slot: 'A' | 'B') => within(screen.getByLabelText(`Files from ${slot}`));
+
+beforeEach(() => {
+  useSourcesStore.getState().reset();
+  serve({
+    '/api/repos/r1/tree': { entries: [file('alpha.md'), file('README.md')] },
+    '/api/repos/r2/tree': { entries: [file('beta.md'), file('README.md')] },
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe('SelectPage', () => {
-  beforeEach(() => {
-    useFlowStore.getState().reset();
-    useSourcesStore.getState().reset();
-    useSourcesStore.getState().addSource('A', SOURCE_A);
-    useSourcesStore.getState().addSource('B', SOURCE_B);
-    vi.stubGlobal('fetch', mockFetch as unknown as typeof fetch);
-  });
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
-  });
-
-  it('renders both trees', async () => {
-    renderPage();
-    expect(await paneA().findByText('alpha.md', { exact: false })).toBeDefined();
-    expect(await paneB().findByText('beta.md', { exact: false })).toBeDefined();
-  });
-
-  it('counts per slot', async () => {
-    renderPage();
-    fireEvent.click(await paneA().findByLabelText('alpha.md'));
-    fireEvent.click(await paneB().findByLabelText('beta.md'));
-    expect(await screen.findByText('A: 1 selected', { exact: false })).toBeDefined();
-    expect(screen.getByText('B: 1 selected', { exact: false })).toBeDefined();
-  });
-
-  it('gates continue', async () => {
-    renderPage();
-    const gate = () => screen.getByRole('button', { name: 'Continue to Merge' });
-    expect((gate() as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/Select at least one file from/)).toBeDefined();
-    fireEvent.click(await paneA().findByLabelText('alpha.md'));
-    expect((gate() as HTMLButtonElement).disabled).toBe(true); // repo B still empty
-    fireEvent.click(await paneB().findByLabelText('beta.md'));
-    expect((gate() as HTMLButtonElement).disabled).toBe(false);
-    // Persisted per slot — the stable keys P-216/P-192 consume.
+  it('needs a file from each side before it continues, and keeps the choice', async () => {
+    useSourcesStore.getState().addSource('A', LEDGER);
+    useSourcesStore.getState().addSource('B', DAYKIT);
+    open();
+    expect(
+      (screen.getByRole('button', { name: 'Continue to Run' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(screen.getByText('Choose at least one file from A and B.')).toBeTruthy();
+    fireEvent.click(await pane('A').findByLabelText('alpha.md'));
+    expect(screen.getByText('Choose at least one file from B.')).toBeTruthy();
+    fireEvent.click(await pane('B').findByLabelText('beta.md'));
+    expect(screen.getByRole('link', { name: 'Continue to Run' }).getAttribute('href')).toBe(
+      '/stitch'
+    );
     expect(useSourcesStore.getState().selectionA).toEqual(['alpha.md']);
-    expect(useSourcesStore.getState().selectionB).toEqual(['beta.md']);
+    cleanup();
+    open();
+    expect(((await pane('B').findByLabelText('beta.md')) as HTMLInputElement).checked).toBe(true);
   });
 
-  it('cross highlight toggle', async () => {
-    renderPage();
-    // README.md exists in BOTH fixtures → the toggle appears.
-    const toggle = await screen.findByRole('checkbox', { name: /shared path/ });
-    expect((toggle as HTMLInputElement).checked).toBe(false);
-    expect(document.querySelectorAll('[data-cross="true"]').length).toBe(0);
-    fireEvent.click(toggle);
-    expect((toggle as HTMLInputElement).checked).toBe(true);
-    // Both panes spotlight the shared row.
-    expect(document.querySelectorAll('[data-cross="true"]').length).toBe(2);
+  it('sends a person without repositories back to choose them', () => {
+    open();
+    expect(screen.getByText('Choose both repositories first.')).toBeTruthy();
+    cleanup();
+    useSourcesStore.getState().addSource('A', LEDGER);
+    open();
+    expect(screen.getByText('Repository B is still missing.')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Choose repositories' })).toBeTruthy();
   });
 });

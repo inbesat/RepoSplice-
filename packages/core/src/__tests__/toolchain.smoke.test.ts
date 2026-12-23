@@ -18,6 +18,6 @@ describe('P-040 core toolchain smoke', () => {
       () => 'unresolvable' as const
     );
     expect(outcome).toBe('unresolvable');
-    expect(typeof window).toBe('undefined');
+    expect('window' in globalThis).toBe(false);
   });
 });

@@ -1,8 +1,5 @@
-// License API — client contract. The serve endpoints (GET /api/licenses/report,
-// POST /api/licenses/decide) do NOT exist yet (P-193 server has only
-// provenance/jobs/settings); P-128/P-127 define the core side. Wire types mirror
-// core license/types.ts STRUCTURALLY but are local on purpose — this package's
-// tsconfig rootDir cannot import the @repo-stitcher/core barrel (TS6059).
+// P-220: client for the licence report and the decision on an unrecognised licence.
+// Wire types are local because this package cannot import the core barrel (TS6059, ADR-104).
 import { describeFailure } from './repos.js';
 
 export type LicenseCategory =
@@ -64,10 +61,11 @@ export interface LicenseReportData {
   unknown: UnknownLicense[];
 }
 
-export async function fetchLicenseReport(): Promise<LicenseReportData> {
+/** `null` until a run has checked licences. */
+export async function fetchLicenseReport(): Promise<LicenseReportData | null> {
   const response = await fetch('/api/licenses/report');
   if (!response.ok) throw new Error(await describeFailure(response));
-  return (await response.json()) as LicenseReportData;
+  return (await response.json()) as LicenseReportData | null;
 }
 
 export type UnknownVerdict = 'allow' | 'deny';

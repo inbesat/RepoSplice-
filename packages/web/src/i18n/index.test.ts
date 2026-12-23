@@ -52,18 +52,18 @@ describe('i18n (P-234)', () => {
   it('interpolates', () => {
     expect(interpolate('step {current} of {total}', { current: 2, total: 6 })).toBe('step 2 of 6');
     expect(interpolate('no placeholders')).toBe('no placeholders');
-    expect(translate('en', 'tour.step', { current: 1, total: 3 })).toBe('step 1 of 3');
+    expect(translate('en', 'tour.step', { current: 1, total: 3 })).toBe('Step 1 of 3');
     renderProbe();
-    expect(document.body.textContent).toContain('step 2 of 6');
+    expect(document.body.textContent).toContain('Step 2 of 6');
   });
 
   it('falls back missing', () => {
-    // 'tour.hero.bullet.1' has no Spanish translation -> English fallback.
-    expect(translate('es', 'tour.hero.bullet.1')).toBe('Pick repo A, pick repo B, click merge.');
+    // Arabic has no strings of its own yet.
+    expect(translate('ar', 'step.sources')).toBe(translate('en', 'step.sources'));
     // an unknown locale falls back to English as well.
-    expect(translate('xx', 'shell.settings')).toBe('settings');
+    expect(translate('xx', 'shell.settings')).toBe('Settings');
     // a translated key stays translated.
-    expect(translate('es', 'shell.settings')).toBe('ajustes');
+    expect(translate('es', 'shell.settings')).toBe('Ajustes');
   });
 
   it('detects locale', () => {

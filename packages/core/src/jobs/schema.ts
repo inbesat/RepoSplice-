@@ -39,6 +39,7 @@ export const PIPELINE_JOBS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS pipeline_jobs
   error_json TEXT,
   stage_status TEXT,
   lease_owner TEXT,
+  lease_token TEXT,
   lease_expires_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_status ON pipeline_jobs (status);

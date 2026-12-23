@@ -1,96 +1,110 @@
-// P-211 — the repo picker: known sources (store + API list), the add form,
-// and the error surface (P-228's pattern — a role="alert" that states the
-// server's message instead of crashing).
-//
-// SLOT-AGNOSTIC BY CONTRACT (the handoff note): `slot: 'A' | 'B'` picks the
-// store list and the form's aria-label; P-212 mounts the same component with
-// `slot="B"`.
+// P-211/P-212: one side of the Source page. It shows the chosen repository, or the ways to
+// choose one. The page owns navigation.
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { JSX } from 'react';
-import { listSources, type SourceRecord } from '../api/repos.js';
+import { shortName, type SourceRecord } from '../api/repos.js';
 import { useSourcesStore, type SourceSlot } from '../store/sources.js';
+import { Origin } from './kit.js';
 import { RepoSourceForm } from './RepoSourceForm.js';
+
+const ROLE: Readonly<Record<SourceSlot, { title: string; hint: string }>> = {
+  A: { title: 'Base repository', hint: 'The project you are building on.' },
+  B: { title: 'Donor repository', hint: 'The project you are taking from.' },
+};
+
+/** At most this many earlier repositories are offered, newest first. */
+const MAX_RECENT = 6;
+
+export function sourceName(record: SourceRecord): string {
+  return record.repo ?? record.path ?? record.id;
+}
 
 export interface RepoPickerProps {
   readonly slot: SourceSlot;
-  /** The picker calls back with every resolved source (page owns navigation). */
-  readonly onResolved?: (record: SourceRecord) => void;
+  /** Repositories this server already has. */
+  readonly known: readonly SourceRecord[];
 }
 
-export function RepoPicker({ slot, onResolved }: RepoPickerProps): JSX.Element {
+export function RepoPicker({ slot, known }: RepoPickerProps): JSX.Element {
   const records = useSourcesStore(state => (slot === 'A' ? state.sourcesA : state.sourcesB));
-  const addSource = useSourcesStore(state => state.addSource);
-  const [error, setError] = useState<string | null>(null);
-  const [known, setKnown] = useState<readonly SourceRecord[]>([]);
+  const other = useSourcesStore(state => (slot === 'A' ? state.sourcesB : state.sourcesA))[0];
+  const chooseSource = useSourcesStore(state => state.chooseSource);
+  const [changing, setChanging] = useState(false);
+  const chosen = records[0];
 
-  // The CLI's own known sources, best-effort: a failure here is a note, not a
-  // crash (the form's own errors are the loud path).
-  useEffect(() => {
-    let cancelled = false;
-    listSources()
-      .then(sources => {
-        if (!cancelled) setKnown(sources);
-      })
-      .catch(() => {
-        if (!cancelled) setKnown([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const choose = (record: SourceRecord): void => {
+    chooseSource(slot, record);
+    setChanging(false);
+  };
 
-  // A source counts when the store has it or the API listed it.
-  const seen = new Set(records.map(record => record.id));
-  const merged = [...records, ...known.filter(record => !seen.has(record.id))];
-
-  function resolve(record: SourceRecord): void {
-    addSource(slot, record);
-    setError(null);
-    onResolved?.(record);
-  }
-
-  async function wrappedOnSuccess(record: SourceRecord): Promise<void> {
-    try {
-      resolve(record);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }
-  }
+  const recent = [...records, ...known]
+    .filter(
+      (record, index, all) =>
+        record.status === 'ready' &&
+        record.id !== chosen?.id &&
+        record.id !== other?.id &&
+        all.findIndex(entry => entry.id === record.id) === index
+    )
+    .slice(0, MAX_RECENT);
 
   return (
-    <section aria-label={`repo ${slot} picker`}>
-      <h2 className="text-title font-semibold">Repo {slot}</h2>
-      <p className="text-muted text-sm">Sources feeding the {slot} side of the stitch.</p>
+    <section aria-label={`Repository ${slot}`} className="pane pane-body flex flex-col gap-5">
+      <header>
+        <h2 className="text-title flex items-center gap-2 font-semibold">
+          <Origin of={slot} />
+          {ROLE[slot].title}
+        </h2>
+        <p className="text-muted">{ROLE[slot].hint}</p>
+      </header>
 
-      {merged.length === 0 ? (
-        <p className="text-muted py-2 text-sm">No sources yet — add one below.</p>
-      ) : (
-        <ul className="py-2 text-sm" aria-label={`known sources ${slot}`}>
-          {merged.map(record => (
-            <li key={record.id} className="flex items-center gap-2 py-0.5">
-              <span className="font-mono">
-                {record.repo ?? record.path ?? record.id}
-                {record.ref !== undefined ? `@${record.ref}` : ''}
-              </span>
-              <span className="text-muted text-xs">{record.kind}</span>
-              <span className="text-success text-xs">{record.status}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {error !== null && (
-        <div role="alert" className="text-danger py-1 text-sm">
-          {error}
+      {chosen !== undefined && (
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1" data-testid={`chosen-${slot}`}>
+            <p className="text-title font-semibold">{shortName(chosen)}</p>
+            <p className="path hint">{sourceName(chosen)}</p>
+            <p className="hint">
+              {chosen.kind === 'github' ? 'GitHub' : 'On this computer'}
+              {chosen.ref === undefined ? '' : `, at ${chosen.ref}`}
+            </p>
+          </div>
+          <button type="button" className="btn" onClick={() => setChanging(value => !value)}>
+            {changing ? 'Keep this one' : 'Change'}
+          </button>
         </div>
       )}
 
-      <RepoSourceForm
-        slot={slot}
-        onSuccess={record => void wrappedOnSuccess(record)}
-        onError={message => setError(message)}
-      />
+      {(chosen === undefined || changing) && (
+        <>
+          <RepoSourceForm slot={slot} onSuccess={choose} />
+          {recent.length > 0 && (
+            <div>
+              <h3 className="label">Used before</h3>
+              <ul
+                className="divide-border divide-y"
+                aria-label={`Earlier repositories for ${slot}`}
+              >
+                {recent.map(record => (
+                  <li key={record.id} className="flex items-center justify-between gap-3 py-1.5">
+                    <span className="path min-w-0">
+                      {sourceName(record)}
+                      {record.ref === undefined ? '' : ` at ${record.ref}`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-label={`Use ${sourceName(record)} as repository ${slot}`}
+                      onClick={() => choose(record)}
+                    >
+                      Use
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
     </section>
   );
 }

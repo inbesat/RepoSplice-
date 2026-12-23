@@ -2,11 +2,10 @@
 //
 // The four required scenarios from the phase spec:
 //
-//   it('tracks a and b')   it('canProceed gate')   it('swap a b')   it('clears stale on change')
+//   it('tracks a and b')   it('canProceed gate')   it('swap a b')
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { canProceedSourceSelection, useSourcesStore } from './selection.js';
-import { useFlowStore } from './flow.js';
 import type { SourceRecord } from '../api/repos.js';
 
 const GITHUB: Omit<SourceRecord, 'id'> = {
@@ -24,7 +23,6 @@ const LOCAL: Omit<SourceRecord, 'id'> = {
 describe('P-212 selection store', () => {
   beforeEach(() => {
     useSourcesStore.getState().reset();
-    useFlowStore.getState().reset();
   });
 
   it('tracks a and b', () => {
@@ -68,22 +66,31 @@ describe('P-212 selection store', () => {
     expect(state.sourcesB.map(record => record.id)).toEqual(['a-1']);
   });
 
-  it('clears stale on change', () => {
-    // Anything built on the old refs is downstream state; today that is the
-    // flow's visited set (P-215 extends the prune to its own state).
-    const flow = useFlowStore.getState();
-    flow.complete('sources');
-    flow.complete('select');
-    expect(useFlowStore.getState().visited).toEqual(['sources', 'select']);
+  it('drops the chosen files when a source changes', () => {
+    const { addSource, setSelection, chooseSource, swapAB } = useSourcesStore.getState();
+    const files = (): readonly (readonly string[])[] => {
+      const { selectionA, selectionB } = useSourcesStore.getState();
+      return [selectionA, selectionB];
+    };
+    addSource('A', { ...GITHUB, id: 'a-1' });
+    addSource('B', { ...LOCAL, id: 'b-1' });
+    setSelection('A', ['one.ts']);
+    setSelection('B', ['two.ts']);
+    swapAB();
+    expect(files()).toEqual([[], []]);
 
-    // A slot change un-visits the downstream steps (Sources stays visited).
-    useSourcesStore.getState().addSource('A', { ...GITHUB, id: 'a-1' });
-    expect(useFlowStore.getState().visited).toEqual(['sources']);
+    setSelection('A', ['one.ts']);
+    chooseSource('A', { ...GITHUB, id: 'a-2', repo: 'acme/other' });
+    expect(useSourcesStore.getState().sourcesA[0]?.id).toBe('a-2');
+    expect(files()).toEqual([[], []]);
+  });
 
-    // And so does the swap.
-    useSourcesStore.getState().addSource('B', { ...LOCAL, id: 'b-1' });
-    useFlowStore.getState().complete('select');
-    useSourcesStore.getState().swapAB();
-    expect(useFlowStore.getState().visited).toEqual(['sources']);
+  it('keeps the chosen files when the same source is chosen again', () => {
+    const { addSource, setSelection, chooseSource } = useSourcesStore.getState();
+    addSource('A', { ...GITHUB, id: 'a-1' });
+    setSelection('A', ['one.ts']);
+    chooseSource('A', { ...GITHUB, id: 'a-1' });
+    chooseSource('A', { ...GITHUB, id: 'a-3', status: 'pending' });
+    expect(useSourcesStore.getState().selectionA).toEqual(['one.ts']);
   });
 });

@@ -15,6 +15,8 @@
 // inventing a command to reach them would test the invention, not the CLI.
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { validateApiResponse } from '@repo-stitcher/core';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -114,50 +116,176 @@ describe('stitch CLI end to end (P-255)', () => {
       expect(lodash?.type).toBe('version');
       expect(lodash?.status).toBe('needs-attention');
 
-      // THE MERGE LEG IS BLOCKED — P-192/P-238 (ADR-168, ADR-179): `stitch merge`
-      // is not a registered command and no production pipeline composition exists,
-      // so the child repo, CREDITS, SBOM and checksums this phase mandates cannot
-      // be produced. These two assertions are a TRIPWIRE: the day the merge
-      // command lands they fail, and this block is replaced by the real
-      // C + CREDITS + SBOM + checksums assertions.
+      // The production driver must refuse those same incompatible constraints.
       const out = join(project.root, 'out');
       const merge = await project.run(['merge', '--yes', '--out', out]);
-      expect(merge.code).toBe(ExitCode.ERROR);
-      expect(merge.output).toContain("unknown command 'merge'");
+      expect(merge.code, merge.output).toBe(ExitCode.DEPS);
+      expect(merge.output).toContain('DEPENDENCY_CONFLICT');
+      expect(merge.output).toContain('lodash');
+      expect(merge.output).toContain('^4.17.21');
+      expect(merge.output).toContain('^3.10.1');
       expect(existsSync(out)).toBe(false);
     } finally {
       await project.dispose();
     }
   });
 
-  // eslint-disable-next-line no-restricted-syntax -- P-255: the blocker is recorded in the skip-ok marker below
-  it.skip('idempotent re merge', async () => {
-    // skip-ok: #192 — `stitch merge` is unregistered and no pipeline composition exists (ADR-168, ADR-179)
-    // The assertions this phase mandates, kept intact so that removing the
-    // `.skip` is the only change needed once `stitch merge` exists.
-    const project = await withProject();
-    try {
-      await project.run(['init', '--no-key-prompt']);
-      const [repoA, repoB] = project.repos;
-      await project.run(['add', repoA, 'src/**']);
-      await project.run(['add', repoB, 'src/**']);
-      const out = join(project.root, 'out');
+  it.runIf(process.env['STITCH_TEST_DOCKER'] === '1')(
+    'idempotent re merge in Docker with a real dry run and a failing build',
+    { timeout: 360_000 },
+    async () => {
+      const project = await withProject();
+      try {
+        const mitLicense = readFileSync(join(project.repos[0], 'LICENSE'), 'utf8');
+        for (const [index, repo] of project.repos.entries()) {
+          writeFileSync(
+            join(repo, 'package.json'),
+            JSON.stringify({
+              name: `parent-${index}`,
+              version: '1.0.0',
+              license: 'MIT',
+              scripts: { test: 'bun src/merge-proof-check.js' },
+            })
+          );
+          writeFileSync(join(repo, 'src', 'merge-proof.js'), `export const value = ${index};\n`);
+          writeFileSync(join(repo, 'LICENSE'), mitLicense);
+          writeFileSync(
+            join(repo, 'src', 'merge-proof-check.js'),
+            [
+              "import { strictEqual } from 'node:assert/strict';",
+              "import { value } from './merge-proof.js';",
+              `strictEqual(value, ${index});`,
+            ].join('\n')
+          );
+          execFileSync('git', ['-C', repo, 'add', '--', 'package.json', 'LICENSE', 'src']);
+          execFileSync('git', [
+            '-C',
+            repo,
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=fixture@example.test',
+            'commit',
+            '-qm',
+            `proof parent ${index}`,
+          ]);
+          const added = await project.run(['add', repo, 'src/merge-proof*']);
+          expect(added.code, added.output).toBe(ExitCode.OK);
+        }
+        const out = join(project.root, 'verified-child');
+        const database = join(project.dir, 'stitch.db');
+        const dry = await project.run(['merge', '--out', out, '--dry-run', '--yes']);
+        expect(dry.code, dry.output).toBe(ExitCode.OK);
+        expect(dry.output).toContain('sandbox: passed');
+        expect(existsSync(out)).toBe(false);
+        expect(existsSync(database)).toBe(false);
 
-      const first = await project.run(['merge', '--yes', '--out', out]);
-      expect(first.code).toBe(ExitCode.OK);
-      const written = ['CREDITS.md', 'sbom.json', 'checksums.sha256'].filter(file =>
-        existsSync(join(out, file))
-      );
-      expect(written).toHaveLength(3);
+        const run = await project.run(['merge', '--out', out, '--yes']);
+        expect(run.code, run.output).toBe(ExitCode.OK);
+        expect(run.output).toContain('sandbox: passed');
+        expect(run.output).toContain('finalize: passed');
+        const rootPackage = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8'));
+        expect(rootPackage.scripts).toEqual({
+          test: '(cd repo-a && bun run test) && (cd repo-b && bun run test)',
+        });
+        for (const path of [
+          'CREDITS.md',
+          'sbom.cyclonedx.json',
+          'checksums.sha256',
+          'repo-a/src/merge-proof.js',
+          'repo-b/src/merge-proof.js',
+        ]) {
+          expect(existsSync(join(out, path)), path).toBe(true);
+        }
+        const history = execFileSync('git', ['-C', out, 'log', '--format=%s'], {
+          encoding: 'utf8',
+        });
+        expect(history).toContain('proof parent 0');
+        expect(history).toContain('proof parent 1');
+        expect(
+          execFileSync('git', ['-C', out, 'status', '--porcelain'], { encoding: 'utf8' })
+        ).toBe('');
+        const credits = readFileSync(join(out, 'CREDITS.md'), 'utf8');
+        expect(credits).toContain('repo-a');
+        expect(credits).toContain('repo-b');
+        expect(JSON.parse(readFileSync(join(out, 'sbom.cyclonedx.json'), 'utf8'))).toMatchObject({
+          bomFormat: 'CycloneDX',
+        });
+        const sums = readFileSync(join(out, 'checksums.sha256'), 'utf8').trim().split(/\r?\n/);
+        for (const line of sums) {
+          const [expected, path] = line.split('  ', 2);
+          expect(path).toBeTruthy();
+          const actual = createHash('sha256')
+            .update(readFileSync(join(out, path ?? '')))
+            .digest('hex');
+          expect(actual, path).toBe(expected);
+        }
+        const repeated = await project.run(['merge', '--out', out, '--yes']);
+        expect(repeated.code, repeated.output).toBe(ExitCode.OK);
+        expect(repeated.output).toContain('Verified existing output');
+        expect(execFileSync('git', ['-C', out, 'log', '--format=%s'], { encoding: 'utf8' })).toBe(
+          history
+        );
 
-      // P-250 — a second merge must not duplicate what the first wrote.
-      const second = await project.run(['merge', '--yes', '--out', out]);
-      expect(second.code).toBe(ExitCode.OK);
-      expect(second.output).not.toContain('already exists');
-    } finally {
-      await project.dispose();
+        const [first] = project.repos;
+        writeFileSync(
+          join(first, 'package.json'),
+          JSON.stringify({
+            name: 'parent-0',
+            version: '1.0.0',
+            license: 'MIT',
+            scripts: {
+              build: 'bun build src/merge-proof.js --outdir dist',
+              test: 'bun src/merge-proof-check.js',
+            },
+          })
+        );
+        writeFileSync(join(first, 'src', 'merge-proof.js'), 'invalid javascript @@@');
+        execFileSync('git', ['-C', first, 'add', '--', 'package.json', 'src/merge-proof.js']);
+        execFileSync('git', [
+          '-C',
+          first,
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.test',
+          'commit',
+          '-qm',
+          'broken build',
+        ]);
+        const rejectedOut = join(project.root, 'should-not-exist');
+        const rejected = await project.run(['merge', '--out', rejectedOut, '--yes']);
+        // P-203 reserves exit 30 for an unavailable sandbox. Here Docker ran
+        // the build and returned a failure, which is the general error exit.
+        expect(rejected.code, rejected.output).toBe(ExitCode.ERROR);
+        expect(rejected.output).toContain('sandbox: failed');
+        expect(rejected.output).toContain('SANDBOX_FAILED');
+        expect(existsSync(rejectedOut)).toBe(false);
+        const { DatabaseSync } = await import('node:sqlite');
+        const historyDb = new DatabaseSync(database, { readOnly: true });
+        try {
+          const jobs = historyDb
+            .prepare(
+              'SELECT status, stage_status, lease_token FROM pipeline_jobs WHERE kind = ? ORDER BY rowid'
+            )
+            .all('merge');
+          expect(jobs.map(job => job['status'])).toEqual(['succeeded', 'succeeded', 'failed']);
+          expect(jobs.every(job => job['lease_token'] === null)).toBe(true);
+          const finalStages = JSON.parse(String(jobs[0]?.['stage_status'])).records;
+          expect(finalStages).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ stage: 'sandbox', status: 'passed' }),
+              expect.objectContaining({ stage: 'finalize', status: 'passed' }),
+            ])
+          );
+        } finally {
+          historyDb.close();
+        }
+      } finally {
+        await project.dispose();
+      }
     }
-  });
+  );
 
   it('exit codes', async () => {
     const project = await withProject();

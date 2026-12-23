@@ -1,55 +1,37 @@
-// P-229 — ordered tour step definitions. Each step targets an element that
-// ALWAYS renders on its page (a `data-tour` anchor), so selectors cannot
-// rot with loading states (the P-229 handoff's strong-coupling rule);
-// Tour.test.tsx resolves every selector on the real route as a guard.
+// P-229: the walkthrough, one entry per step of the strand.
+
+import type { StepDef } from '../../router.js';
 
 export interface TourStep {
-  /** Selector for the always-rendered spotlight anchor. */
-  readonly target: string;
-  /** Route the step lives on; the tour points users there. */
-  readonly route: string;
+  readonly id: StepDef['id'];
   readonly title: string;
   readonly body: string;
-  /** Last step's button reads Finish instead of Next. */
-  readonly nextLabel?: string;
 }
 
 export const TOUR_STEPS: readonly TourStep[] = [
   {
-    target: '[data-tour="add-a"]',
-    route: '/sources',
-    title: 'Pick repo A',
-    body: 'Add the first source — a GitHub repo or a local path.',
+    id: 'sources',
+    title: 'Choose two repositories',
+    body: 'A is the project you are building on. B is the one you are taking from. Neither is changed: RepoSplice works on copies.',
   },
   {
-    target: '[data-tour="add-b"]',
-    route: '/sources',
-    title: 'Pick repo B',
-    body: 'Add the second source to merge against.',
+    id: 'select',
+    title: 'Choose files from each',
+    body: 'Files from A go into repo-a/ and files from B into repo-b/, so two files with the same path never overwrite each other.',
   },
   {
-    target: '[data-tour="select-files"]',
-    route: '/select',
-    title: 'Select files',
-    body: 'Choose which files from each repo end up in the merge.',
+    id: 'stitch',
+    title: 'Describe what to build',
+    body: 'An agent can connect the two sets of files for you. Leave the request empty to combine them as they are. Docker then installs, builds and tests the result.',
   },
   {
-    target: '[data-tour="run-merge"]',
-    route: '/stitch',
-    title: 'Run the merge',
-    body: 'Start the run — reasoning and tool calls stream live.',
+    id: 'review',
+    title: 'Read every change',
+    body: 'You see each file the agent wrote, the dependency versions, the licences and the test output. Leave files out or ask for changes. Nothing is created until you say so.',
   },
   {
-    target: '[data-tour="review"]',
-    route: '/review',
-    title: 'Review the proposal',
-    body: 'Check the diff, dependency conflicts, and licenses; exclude files if needed.',
-  },
-  {
-    target: '[data-tour="results"]',
-    route: '/results',
-    title: 'View the result',
-    body: 'Build and sandbox verdicts, CREDITS, and provenance land here.',
-    nextLabel: 'Finish',
+    id: 'results',
+    title: 'Use the new repository',
+    body: 'It is an ordinary Git repository on your computer, with the history of the files you chose and a record of where each one came from.',
   },
 ];

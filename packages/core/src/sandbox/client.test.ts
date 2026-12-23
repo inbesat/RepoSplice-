@@ -17,6 +17,10 @@ import { Readable } from 'node:stream';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runBuild } from './build.js';
+import { runTests } from './test.js';
+import { installDeps } from './install.js';
+import { DEFAULT_LIMITS, defaultLimits } from './limits.js';
 import {
   SandboxClient,
   demuxDockerLogs,
@@ -64,7 +68,11 @@ interface FakeContainerConfig {
   id?: string;
   wait?: () => Promise<unknown>;
   startRejects?: boolean;
-  logs?: () => Promise<Buffer | string>;
+  logs?: (options?: {
+    stdout?: boolean;
+    stderr?: boolean;
+    follow?: boolean;
+  }) => Promise<Buffer | string | NodeJS.ReadableStream>;
   logsReject?: boolean;
   removeRejects?: boolean;
   stats?: unknown;
@@ -81,9 +89,9 @@ function makeFakeContainer(calls: FakeCalls, config: FakeContainerConfig = {}): 
       calls.waited += 1;
       return config.wait === undefined ? { StatusCode: 0 } : config.wait();
     },
-    async logs() {
+    async logs(options) {
       if (config.logsReject === true) throw new Error('logs exploded');
-      return config.logs === undefined ? Buffer.from('') : config.logs();
+      return config.logs === undefined ? Buffer.from('') : config.logs(options);
     },
     async remove(options) {
       if (config.removeRejects === true) throw new Error('remove exploded');
@@ -276,16 +284,21 @@ describe('P-168 SandboxClient', () => {
   });
 
   it('disables network', async () => {
-    // Default: the network is allowed (no NetworkMode override).
+    // Default execution is offline; only an explicit per-run opt-in is online.
     const allowed = makeFakeDocker();
     await new SandboxClient({ docker: allowed.docker }).run(SPEC, { timeoutMs: 5_000 });
-    expect(allowed.calls.created[0]?.HostConfig?.NetworkMode).toBeUndefined();
+    expect(allowed.calls.created[0]?.HostConfig?.NetworkMode).toBe('none');
+    await new SandboxClient({ docker: allowed.docker }).run({ ...SPEC, networkDisabled: false });
+    expect(allowed.calls.created[1]?.HostConfig?.NetworkMode).toBeUndefined();
 
     // networkAllowed:false forces NetworkMode:'none' (config sandbox.networkAllow).
     const offline = makeFakeDocker();
-    await new SandboxClient({ docker: offline.docker, networkAllowed: false }).run(SPEC, {
-      timeoutMs: 5_000,
-    });
+    await new SandboxClient({ docker: offline.docker, networkAllowed: false }).run(
+      { ...SPEC, networkDisabled: false },
+      {
+        timeoutMs: 5_000,
+      }
+    );
     expect(offline.calls.created[0]?.HostConfig?.NetworkMode).toBe('none');
 
     // A per-spec opt-out does the same even when the client allows network.
@@ -295,6 +308,65 @@ describe('P-168 SandboxClient', () => {
       { timeoutMs: 5_000 }
     );
     expect(perSpec.calls.created[0]?.HostConfig?.NetworkMode).toBe('none');
+  });
+
+  it('isolates real build/test requests while preserving ADR-044 writable workspace', async () => {
+    const { docker, calls } = makeFakeDocker();
+    const client = new SandboxClient({ docker, networkAllowed: true });
+    await runBuild('node', '/staged/repo', {}, client);
+    await runTests('node', '/staged/repo', {}, client);
+    for (const request of calls.created) {
+      expect(request.Env).toContain('XDG_CACHE_HOME=/tmp/.cache');
+      expect(request.HostConfig).toMatchObject({
+        Memory: DEFAULT_LIMITS.memMb * 1024 * 1024,
+        NanoCpus: DEFAULT_LIMITS.cpuCount * 1e9,
+        NetworkMode: 'none',
+        ReadonlyRootfs: true,
+        CapDrop: ['ALL'],
+        CapAdd: ['DAC_OVERRIDE'],
+        SecurityOpt: ['no-new-privileges'],
+        Binds: ['/staged/repo:/workspace:rw'],
+        Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=256m,mode=1777' },
+      });
+    }
+    expect(calls.removed).toHaveLength(2);
+    expect(calls.removed.every(options => options.v === true)).toBe(true);
+  });
+
+  it('honors resolved config resources rather than overwriting them with fallback literals', async () => {
+    const { docker, calls } = makeFakeDocker();
+    const configured = defaultLimits({ limits: { memory: '2g', cpu: '1', timeout: 600 } });
+    expect(configured.isOk()).toBe(true);
+    if (configured.isErr()) return;
+    const client = new SandboxClient({ docker, limits: configured.value });
+    await runBuild('node', '/staged/repo', {}, client);
+    expect(calls.created[0]?.HostConfig).toMatchObject({
+      Memory: 2048 * 1024 * 1024,
+      NanoCpus: 1e9,
+    });
+    await client.run({ ...SPEC, memory: 512 * 1024 * 1024, cpus: 0.5 });
+    expect(calls.created[1]?.HostConfig).toMatchObject({
+      Memory: 512 * 1024 * 1024,
+      NanoCpus: 0.5e9,
+    });
+  });
+
+  it('keeps the installer an explicit online writable phase', async () => {
+    const { docker, calls } = makeFakeDocker();
+    const workspace = await mkdtemp(join(tmpdir(), 'stitch-installer-'));
+    try {
+      const installed = await installDeps('node', workspace, {}, new SandboxClient({ docker }));
+      expect(installed.isOk()).toBe(true);
+      expect(calls.created[0]?.HostConfig).toMatchObject({
+        Binds: [`${workspace}:/workspace:rw`],
+        ReadonlyRootfs: false,
+        CapDrop: ['ALL'],
+        CapAdd: ['DAC_OVERRIDE'],
+      });
+      expect(calls.created[0]?.HostConfig?.NetworkMode).toBeUndefined();
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
   });
 
   it('always cleans up', async () => {
@@ -465,11 +537,17 @@ describe('P-168 SandboxClient', () => {
       Image: 'img:1',
       Cmd: ['sh', '-c', 'bun test'],
       WorkingDir: '/work',
-      Env: ['CI=1', 'NODE_ENV=test'],
+      Env: ['XDG_CACHE_HOME=/tmp/.cache', 'CI=1', 'NODE_ENV=test'],
       HostConfig: {
-        Binds: ['/host/a:/c/a'],
+        Binds: ['/host/a:/c/a:rw'],
         Memory: 512 * 1024 * 1024,
         NanoCpus: 2_000_000_000,
+        NetworkMode: 'none',
+        ReadonlyRootfs: true,
+        CapDrop: ['ALL'],
+        CapAdd: ['DAC_OVERRIDE'],
+        SecurityOpt: ['no-new-privileges'],
+        Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=256m,mode=1777' },
       },
     });
   });
@@ -489,6 +567,73 @@ describe('P-168 SandboxClient', () => {
     // The newest lines survive the cap.
     const many = Buffer.concat(Array.from({ length: 5 }, (_, i) => frame(1, `line${i}\n`)));
     expect(demuxDockerLogs(many, 2)).toEqual({ stdout: ['line3', 'line4'], stderr: [] });
+  });
+
+  it('streams fragmented Docker frames, bounds a giant line, and scrubs split secrets', async () => {
+    let streamed = false;
+    const header = Buffer.alloc(8);
+    header[0] = 1;
+    header.writeUInt32BE(4 * 1024 * 1024 + 1, 4);
+    const { docker } = makeFakeDocker({
+      container: {
+        logs: async options => {
+          streamed = options?.follow === true;
+          return Readable.from(
+            (function* () {
+              yield header.subarray(0, 3);
+              yield header.subarray(3);
+              for (let i = 0; i < 128; i++) yield Buffer.alloc(32 * 1024, 'x');
+              yield Buffer.from('\n');
+              const tail = Buffer.concat([
+                frame(1, 'leak secret-'),
+                frame(2, 'error\n'),
+                frame(1, 'value 😀\n'),
+              ]);
+              for (const byte of tail) yield Buffer.from([byte]);
+            })()
+          );
+        },
+      },
+    });
+    const result = await new SandboxClient({ docker, maxLogLines: 2 }).run({
+      ...SPEC,
+      env: { API_TOKEN: 'secret-value' },
+    });
+    expect(streamed).toBe(true);
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.stdout).toHaveLength(2);
+      expect(Buffer.byteLength(result.value.stdout[0] ?? '')).toBeLessThanOrEqual(16 * 1024);
+      expect(result.value.stdout[1]).toBe('leak [REDACTED] 😀');
+      expect(result.value.stderr).toEqual(['error']);
+    }
+  });
+
+  it('bounds total retained log bytes as well as lines for both read APIs', async () => {
+    const { docker } = makeFakeDocker({
+      containersById: {
+        bounded: {
+          logs: async () =>
+            Readable.from(
+              (function* () {
+                for (let i = 0; i < 500; i++)
+                  yield frame(1, `${'x'.repeat(16 * 1024 - 20)} ${i}\n`);
+              })()
+            ),
+        },
+      },
+    });
+    const result = await new SandboxClient({ docker }).logs('bounded');
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.stdout.length).toBeGreaterThan(0);
+      expect(
+        result.value.stdout.reduce((bytes, line) => bytes + Buffer.byteLength(line), 0)
+      ).toBeLessThanOrEqual(1024 * 1024);
+      expect(result.value.stdout.at(-1)).toContain('499');
+    }
+    const bounded = demuxDockerLogs(frame(1, 'z'.repeat(2 * 1024 * 1024)));
+    expect(Buffer.byteLength(bounded.stdout.join(''))).toBeLessThanOrEqual(16 * 1024);
   });
 
   it('creates a real client without contacting the daemon', () => {

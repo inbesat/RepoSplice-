@@ -117,7 +117,7 @@ describe('P-028 messages.create: fetch injection smoke test', () => {
   });
 
   it('hits the resolved baseURL+path with the chosen model + x-api-key auth', async () => {
-    const stubFetch: typeof fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const stubFetch: typeof fetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       captured = { url: String(input), init: init ?? {} };
       const body = JSON.stringify({
         id: 'msg_test',

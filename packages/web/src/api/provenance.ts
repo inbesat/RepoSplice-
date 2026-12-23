@@ -1,11 +1,5 @@
-// P-222 — Web: provenance CREDITS preview (client contracts).
-//
-// Serves-side endpoints (P-181 provenance map, P-182 CREDITS, P-183 SBOM)
-// do not exist yet — P-192 handler-map is deferred. This module FIXES the
-// client contract; the server lane implements the same shapes.
-//
-// Wire types are local: the web tsconfig rootDir cannot import the core
-// barrel (TS6059, ADR-104 precedent).
+// P-222: client for the provenance routes: the file map, CREDITS and the SBOM.
+// Wire types are local because this package cannot import the core barrel (TS6059, ADR-104).
 
 import { describeFailure } from './repos.js';
 import { parseConfidence, type ConfidenceView } from './confidence.js';
@@ -19,11 +13,22 @@ export interface OriginRow {
   repo: string;
   commit: string;
   author?: string;
+  /** Where the file was in its own repository. */
+  sourcePath?: string;
   /** P-352: the file's composite confidence, when provenance recorded one. */
   confidence?: ConfidenceView;
 }
 
-/** `GET /api/provenance/map` — path → simplified origin. */
+/** One attribution as a finished run saved it (core's `FileOrigin`). */
+export interface FileOrigin {
+  readonly file: string;
+  readonly repo: string;
+  readonly sourceCommit: string;
+  readonly sourcePath: string;
+  readonly sourceAuthor?: string;
+}
+
+/** `GET /api/provenance/map`: path to simplified origin. */
 export type ProvenanceMap = Record<string, OriginRow>;
 
 /** One repo group in the generated CREDITS document. */
@@ -56,6 +61,7 @@ export async function getProvenanceMap(): Promise<ProvenanceMap> {
       repo: String(v.repo ?? 'unknown'),
       commit: String(v.commit ?? v.sourceCommit ?? ''),
       ...(author !== undefined && author !== null ? { author: String(author) } : {}),
+      ...(typeof v.sourcePath === 'string' ? { sourcePath: v.sourcePath } : {}),
       ...(confidence !== undefined ? { confidence } : {}),
     };
   }
@@ -63,18 +69,18 @@ export async function getProvenanceMap(): Promise<ProvenanceMap> {
 }
 
 /** `GET /api/provenance/credits` — the generated CREDITS markdown + groups. */
-export async function getCredits(): Promise<CreditsDoc> {
+export async function getCredits(): Promise<CreditsDoc | null> {
   const response = await fetch('/api/provenance/credits');
   if (!response.ok) throw new Error(await describeFailure(response));
-  return (await response.json()) as CreditsDoc;
+  return (await response.json()) as CreditsDoc | null;
 }
 
 /**
  * `GET /api/provenance/sbom` — the rendered SBOM document (P-183,
  * CycloneDX JSON). Parsed as a plain object; the SBOM tab pretty-prints it.
  */
-export async function getSbom(): Promise<Record<string, unknown>> {
+export async function getSbom(): Promise<Record<string, unknown> | null> {
   const response = await fetch('/api/provenance/sbom');
   if (!response.ok) throw new Error(await describeFailure(response));
-  return (await response.json()) as Record<string, unknown>;
+  return (await response.json()) as Record<string, unknown> | null;
 }

@@ -68,6 +68,8 @@ export function asProviderError(value: unknown, providerName: string): ProviderE
     const candidate = value as unknown as ProviderError;
     return {
       ...candidate,
+      // On a real Error `message` is not enumerable, so the spread leaves it behind.
+      message: candidate.message,
       providerName:
         typeof candidate.providerName === 'string' && candidate.providerName.length > 0
           ? candidate.providerName
@@ -76,7 +78,10 @@ export function asProviderError(value: unknown, providerName: string): ProviderE
   }
   return {
     kind: 'unknown',
-    message: value instanceof Error ? value.message : String(value),
+    message:
+      value instanceof Error || (isRecord(value) && typeof value.message === 'string')
+        ? String(value.message)
+        : String(value),
     providerName,
     retryable: false,
   };

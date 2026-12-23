@@ -89,7 +89,7 @@ describe('FileTree virtualization (P-232)', () => {
     );
     render(<FileTree source={SOURCE} height={140} />);
     fireEvent.change(
-      await screen.findByRole('searchbox', { name: 'find file' }, { timeout: 10_000 }),
+      await screen.findByRole('searchbox', { name: 'Find a file' }, { timeout: 10_000 }),
       {
         target: { value: 'needle' },
       }

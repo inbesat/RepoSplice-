@@ -1,63 +1,82 @@
-// P-214 — file selection for BOTH sources: the split A/B tree view, combined
-// per-slot counts, and the sticky "Continue to Merge" gate (both selections
-// non-empty). Selections live in the store (selectionA/selectionB) — the
-// stable keys P-216/P-192 consume.
+// P-214: which files from each? The choice lives in the store, so it survives moving
+// between pages.
 
 import type { JSX } from 'react';
-import { useNavigate } from 'react-router';
+import { Link } from 'react-router';
 import { SplitTreeView } from '../components/SplitTreeView.js';
+import { Origin, PageHead } from '../components/kit.js';
 import { canProceedSelection } from '../store/selectors.js';
 import { useSourcesStore } from '../store/selection.js';
 
+/** The server refuses more than this in one merge. */
+export const MAX_FILES = 20_000;
+
 export function SelectPage(): JSX.Element {
-  const navigate = useNavigate();
   const sourceA = useSourcesStore(state => state.sourcesA[0]);
   const sourceB = useSourcesStore(state => state.sourcesB[0]);
   const selectionA = useSourcesStore(state => state.selectionA);
   const selectionB = useSourcesStore(state => state.selectionB);
   const setSelection = useSourcesStore(state => state.setSelection);
 
-  if (sourceA === undefined && sourceB === undefined) {
+  if (sourceA === undefined || sourceB === undefined) {
     return (
-      <section data-tour="select-files">
-        <h2 className="text-title font-semibold">Select</h2>
-        <p className="text-muted">Pick a source first — the file tree loads here once you do.</p>
-      </section>
+      <>
+        <PageHead title="Choose files">
+          {sourceA === undefined && sourceB === undefined
+            ? 'Choose both repositories first.'
+            : `Repository ${sourceA === undefined ? 'A' : 'B'} is still missing.`}
+        </PageHead>
+        <Link to="/sources" className="btn btn-primary">
+          Choose repositories
+        </Link>
+      </>
     );
   }
 
-  const ready = canProceedSelection({ selectionA, selectionB });
+  const total = selectionA.length + selectionB.length;
+  const tooMany = total > MAX_FILES;
+  const ready = canProceedSelection({ selectionA, selectionB }) && !tooMany;
+  const missing = [
+    ...(selectionA.length === 0 ? ['A'] : []),
+    ...(selectionB.length === 0 ? ['B'] : []),
+  ].join(' and ');
+
   return (
-    <section aria-label="Select files" data-tour="select-files">
-      <div className="mb-2 flex items-center justify-between">
-        <h2 className="text-title font-semibold">Select files</h2>
-        <p className="text-body text-muted" data-testid="slot-counts">
-          A: {selectionA.length} selected · B: {selectionB.length} selected
-        </p>
-      </div>
+    <>
+      <PageHead title="Choose files">
+        Files from A go into <code className="path">repo-a/</code> and files from B into{' '}
+        <code className="path">repo-b/</code>, so equal paths never overwrite each other. Each{' '}
+        <code className="path">package.json</code> comes along even if you leave it out.
+      </PageHead>
       <SplitTreeView
-        {...(sourceA !== undefined ? { sourceA } : {})}
-        {...(sourceB !== undefined ? { sourceB } : {})}
-        onSelectionA={paths => setSelection('A', paths)}
-        onSelectionB={paths => setSelection('B', paths)}
+        sourceA={sourceA}
+        sourceB={sourceB}
+        selectionA={selectionA}
+        selectionB={selectionB}
+        onSelection={setSelection}
       />
-      <div className="sticky bottom-0 mt-4 flex items-center gap-3 border-t border-border bg-bg py-3">
-        <button
-          type="button"
-          disabled={!ready}
-          onClick={() => navigate('/stitch')}
-          className="rounded-md bg-stitch-700 px-4 py-2 text-body text-white disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Continue to Merge
-        </button>
+      <div className="action-bar">
+        {ready ? (
+          <Link to="/stitch" className="btn btn-primary">
+            Continue to Run
+          </Link>
+        ) : (
+          <button type="button" className="btn" disabled>
+            Continue to Run
+          </button>
+        )}
+        <p className="flex items-center gap-2" data-testid="slot-counts">
+          <Origin of="A" /> {selectionA.length}
+          <Origin of="B" /> {selectionB.length}
+        </p>
         {!ready && (
-          <p className="text-caption text-muted">
-            Select at least one file from {selectionA.length === 0 ? 'repo A' : ''}
-            {selectionA.length === 0 && selectionB.length === 0 ? ' and ' : ''}
-            {selectionB.length === 0 ? 'repo B' : ''} to continue.
+          <p className="text-muted" role="status">
+            {tooMany
+              ? `One merge can take ${MAX_FILES} files. ${total} are chosen.`
+              : `Choose at least one file from ${missing}.`}
           </p>
         )}
       </div>
-    </section>
+    </>
   );
 }

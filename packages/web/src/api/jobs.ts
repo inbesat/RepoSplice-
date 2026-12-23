@@ -1,64 +1,44 @@
-// P-224 — job-history client contracts.
-//
-// CLIENT CONTRACT: the serve endpoints do not exist yet (P-247 job store and
-// the P-192 handler-map are deferred). These shapes mirror what P-247 will
-// persist and what `stitch status` (P-194) reads back, per the P-224
-// handoff note: keep JobSummary fields stable.
-//
-// The realtime side is the 'jobs' WS topic (P-223 transport): every job
-// event (added or updated) arrives as a bare JobSummary envelope payload;
-// HistoryPage prepends unseen ids and patches known ones.
+// P-224: the run history.
 
-import { describeFailure } from './repos.js';
+import type { FileOrigin } from './provenance.js';
+import type { DependencyReport } from './deps.js';
+import type { LicenseReportData } from './licenses.js';
+import type { SandboxEvidence } from './sandbox.js';
+import type { MergeState, ProposedDiff } from '@repo-stitcher/shared';
+import {
+  getJob as fetchJob,
+  type JobKindWire,
+  type JobStatusWire,
+  type JobSummaryWire,
+} from './client.generated.js';
 
-export type JobKind = 'merge' | 'verify';
+export { getJobs, rerunJob } from './client.generated.js';
 
-export type JobStatus = 'running' | 'succeeded' | 'failed';
+export type JobKind = JobKindWire;
+export type JobStatus = JobStatusWire;
+export type JobSummary = JobSummaryWire;
 
-export interface JobSummary {
-  id: string;
-  kind: JobKind;
-  status: JobStatus;
-  /** ISO timestamp of when the job started. */
-  started: string;
-  /** ISO timestamp of when the job finished (absent while running). */
-  finished?: string;
-  durationMs?: number;
-  /** One-line result summary, e.g. '12 files · 3 deps · 2 licenses'. */
-  result?: string;
+/** Everything one run left behind. Runs from the CLI save less than this. */
+export interface RunRecord {
+  readonly state?: MergeState;
+  readonly evidence?: {
+    readonly deps?: DependencyReport;
+    readonly licenses?: LicenseReportData;
+    readonly sandbox?: SandboxEvidence;
+    readonly provenance?: {
+      readonly origins: readonly FileOrigin[];
+      readonly credits: string;
+      readonly sbom: string;
+    };
+  };
+  readonly proposal?: ProposedDiff;
 }
 
 export interface JobDetail {
-  summary: JobSummary;
-  /** Placeholder for P-181 provenance / P-177 sandbox / P-186 checksums. */
-  extras?: Record<string, unknown>;
+  readonly summary: JobSummary;
+  readonly extras?: RunRecord;
 }
 
-/** GET /api/jobs — the history list (newest first is the server's job). */
-export async function getJobs(): Promise<JobSummary[]> {
-  const response = await fetch('/api/jobs');
-  if (!response.ok) throw new Error(await describeFailure(response));
-  const body = (await response.json()) as { jobs?: JobSummary[] } | JobSummary[];
-  return Array.isArray(body) ? body : (body.jobs ?? []);
-}
-
-/** GET /api/jobs/<id> — full detail (provenance, sandbox, checksums). */
 export async function getJob(id: string): Promise<JobDetail> {
-  const response = await fetch(`/api/jobs/${encodeURIComponent(id)}`);
-  if (!response.ok) throw new Error(await describeFailure(response));
-  return (await response.json()) as JobDetail;
-}
-
-/**
- * POST /api/jobs/<id>/rerun — re-POSTs the job (P-192 with saved sources).
- * Returns the fresh JobSummary of the new run.
- */
-export async function rerunJob(id: string): Promise<JobSummary> {
-  const response = await fetch(`/api/jobs/${encodeURIComponent(id)}/rerun`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jobId: id }),
-  });
-  if (!response.ok) throw new Error(await describeFailure(response));
-  return (await response.json()) as JobSummary;
+  return (await fetchJob(id)) as JobDetail;
 }

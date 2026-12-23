@@ -287,8 +287,8 @@ describe('P-127 policy: non-JS repo GPL handling', () => {
   });
 });
 
-describe('P-127 policy: dual non-compliance', () => {
-  it('dual non-compliance affects verdict', () => {
+describe('P-127 policy: dual selection', () => {
+  it('allows a compliant selected branch even when another alternative is non-compliant', () => {
     const declared = [makeDeclared('a', 'MIT OR GPL-3.0-only')];
     const matrix = checkCompatibility(['MIT'], permissivePolicy); // expanded
     const gpl = checkGpl(declared, true);
@@ -299,8 +299,9 @@ describe('P-127 policy: dual non-compliance', () => {
     const fields = { declared, unknown, gplWarnings: gpl, matrix, dual, deep };
     const report = evaluatePolicy(fields, permissivePolicy, new Map());
 
-    // dual.allCompliant is false, so should add reasons
-    // but recommended is MIT which is compliant
-    expect(report.reasons.some(r => r.startsWith('dual-'))).toBe(true);
+    expect(report.verdict).toBe('allow');
+    expect(report.blocking).toBe(false);
+    expect(finalGate(report)).toBe(true);
+    expect(report.reasons.some(r => r.startsWith('dual-'))).toBe(false);
   });
 });

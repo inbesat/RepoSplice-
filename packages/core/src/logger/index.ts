@@ -9,6 +9,9 @@ const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
 const isPretty =
   !isTest && process.env.NODE_ENV !== 'production' && process.env.LOG_PRETTY !== 'false';
 
+// Stdout carries `--json` reports and the MCP protocol, so logs stay off it.
+const STDERR = 2;
+
 const baseOptions: LoggerOptions = {
   level: process.env.LOG_LEVEL ?? 'info',
   redact: { paths: redactPaths, censor: '[REDACTED]' },
@@ -21,11 +24,13 @@ const prettyOptions: LoggerOptions = {
   ...baseOptions,
   transport: {
     target: 'pino-pretty',
-    options: { colorize: true, translateTime: 'SYS:standard' },
+    options: { colorize: true, translateTime: 'SYS:standard', destination: STDERR },
   },
 };
 
-export const logger: Logger = pino(isPretty ? prettyOptions : baseOptions);
+export const logger: Logger = isPretty
+  ? pino(prettyOptions)
+  : pino(baseOptions, pino.destination(STDERR));
 
 export function createJobLogger(jobId: string): Logger {
   return logger.child({ jobId });

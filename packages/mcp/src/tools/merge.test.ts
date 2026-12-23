@@ -159,8 +159,8 @@ describe('stitch_merge (P-359)', () => {
     expect((await callErr(handler, MERGE_ARGS)).code).toBe('CONFIG_ERROR');
   });
 
-  it('refuses every call when the core barrel exposes no job API', async () => {
-    const ports = await loadMergePorts();
+  it('refuses every call with the reason when the merge runner cannot load', async () => {
+    const ports = await loadMergePorts(() => Promise.reject(new Error('not installed')));
     const refused = (await ports.createJob({
       repoA: 'a',
       repoB: 'b',
@@ -172,8 +172,8 @@ describe('stitch_merge (P-359)', () => {
     expect(refused.isErr()).toBe(true);
     expect(refused._unsafeUnwrapErr()).toEqual({
       code: 'CONFIG_ERROR',
-      field: 'mcp.core',
-      message: expect.stringContaining('no job API'),
+      field: 'mcp.merge',
+      message: expect.stringContaining('not installed'),
     });
     expect(() => ports.notify(toProgressNotification('tok-1', 1, 3))).not.toThrow();
   });

@@ -17,6 +17,7 @@
 //   touch before touching anything, and any failure restores all of it and
 //   moves the file back. A partially-rewritten tree is never observable.
 
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { ok, err, type Result } from 'neverthrow';
 import { stitchErrorMessage, type StitchError } from '../../result/index.js';
@@ -158,21 +159,14 @@ export function rewriteImportRefs(
   content: string,
   replacements: ReadonlyMap<string, string>
 ): string {
-  let out = content;
-  for (const [oldRef, newRef] of replacements) {
-    if (oldRef === newRef) continue;
-    const escaped = oldRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // Only matches the specifier inside import/export/require syntax.
-    const anchored = new RegExp(
-      `((?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\brequire\\s*\\(\\s*|\\bimport\\s*))(['"])${escaped}\\2`,
-      'g'
-    );
-    out = out.replace(
-      anchored,
-      (_match, prefix: string, quote: string) => `${prefix}${quote}${newRef}${quote}`
-    );
-  }
-  return out;
+  // One pass prevents a new specifier from being rewritten again as an old one.
+  return content.replace(
+    /((?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s*))(['"])([^'"\r\n]+)\2/g,
+    (match, prefix: string, quote: string, oldRef: string) => {
+      const newRef = replacements.get(oldRef);
+      return newRef === undefined ? match : `${prefix}${quote}${newRef}${quote}`;
+    }
+  );
 }
 
 /** Options for `planMove`. */
@@ -232,23 +226,31 @@ export async function planMove(
     });
   }
 
-  // Every staged JS/TS file that resolves a relative import to `source` needs a
-  // rewrite. Non-JS files and the moved file itself are skipped.
+  // Repair incoming refs and rebase the moved file's own relative refs from its
+  // new directory. Keep rewrite.file at the original path for capture and undo.
   const importRewrites: ImportRewrite[] = [];
   for (const candidate of staged) {
-    if (candidate === source) continue;
     if (!JS_EXTENSIONS.has(extensionOf(candidate))) continue;
     const read = await readStaged(ctx, candidate);
     if (read.isErr()) continue;
     const specifiers = parseJsImports(read.value);
     for (const specifier of specifiers) {
       if (classifyJsSpecifier(specifier) !== 'relative') continue;
+      if (candidate === source && !specifier.startsWith('.')) continue;
       const target = resolveRelativeImport(candidate, specifier, stagedSet);
-      if (target !== source) continue;
+      if (candidate !== source && target !== source) continue;
+      const newRef = rewriteSpecifier(
+        candidate === source ? destination : candidate,
+        // Rebase the written path, not the resolver's /index or TS target:
+        // NodeNext .js refs and directory imports must keep their resolution style.
+        target === source ? destination : posix.join(dirOf(candidate), specifier),
+        specifier
+      );
+      if (newRef === specifier) continue;
       importRewrites.push({
         file: candidate,
         oldRef: specifier,
-        newRef: rewriteSpecifier(candidate, destination, specifier),
+        newRef,
       });
     }
   }
@@ -299,7 +301,7 @@ export async function executeMove(
   // Restore everything captured above, and undo the move.
   const rollback = async (): Promise<void> => {
     for (const [path, content] of originals) {
-      const w = await writeStaged(ctx, path, content);
+      const w = await writeStaged(ctx, path === plan.from ? plan.to : path, content);
       if (w.isErr()) ctx.logger?.warn?.({ path }, 'move_file rollback rewrite failed');
     }
     const back = await moveStaged(ctx, plan.to, plan.from);
@@ -316,7 +318,7 @@ export async function executeMove(
     if (content === undefined) continue;
     const updated = rewriteImportRefs(content, replacements);
     if (updated === content) continue;
-    const written = await writeStaged(ctx, path, updated);
+    const written = await writeStaged(ctx, path === plan.from ? plan.to : path, updated);
     if (written.isErr()) {
       await rollback();
       return err(written.error);

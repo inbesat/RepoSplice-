@@ -3,24 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>repo-stitcher</title>
-    <!-- P-237 — critical CSS: the shell paints with the token background and
-         the app font stack before the bundled stylesheet arrives. -->
+    <title>RepoSplice</title>
+    <!-- P-237: the first paint has the right background and font before the bundled
+         stylesheet arrives. The values match theme/tokens.css. -->
     <style>
       html {
-        background: var(--bg, #f7f7f8);
+        background: var(--bg, #f1f3f4);
+      }
+
+      html.dark {
+        background: var(--bg, #0f1214);
       }
 
       body {
         margin: 0;
-        background: var(--bg, #f7f7f8);
-        color: var(--text, #14141a);
-        font-family: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+        color: var(--text, #13181c);
+        font-family: 'Atkinson Hyperlegible Next Variable', ui-sans-serif, system-ui, sans-serif;
       }
     </style>
-    <!-- P-237 — no theme flash: the persisted theme is resolved BEFORE the
-         first paint, exactly like theme/ThemeProvider.tsx does on mount
-         (localStorage 'stitch-theme', 'auto' -> prefers-color-scheme). -->
+    <!-- P-237: the saved theme is applied before the first paint, by the same rule as
+         theme/ThemeProvider.tsx. -->
     <script>
       (function () {
         try {
@@ -35,7 +37,7 @@
           root.setAttribute('data-theme', dark ? 'dark' : 'light');
           root.classList.toggle('dark', dark);
         } catch (error) {
-          /* storage blocked — ThemeProvider resolves the theme on mount */
+          /* Storage is blocked. ThemeProvider applies the theme when it mounts. */
         }
       })();
     </script>

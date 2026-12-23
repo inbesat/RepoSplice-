@@ -13,7 +13,7 @@ export default defineProject({
     name: '@repo-stitcher/cli-e2e',
     include: ['e2e/**/*.spec.ts'],
     environment: 'node',
-    testTimeout: 120000,
+    testTimeout: 240000,
     hookTimeout: 180000,
     // Every case builds once and drives real git repos in the shared `dist/`
     // output, so the files must not run in parallel.

@@ -72,36 +72,14 @@ export function translate(
   return interpolate(template, params);
 }
 
-const ERROR_TITLE_KEYS: Readonly<Record<ErrorFamily, Keys>> = {
-  config: 'error.config.title',
-  license: 'error.license.title',
-  sandbox: 'error.sandbox.title',
-  ai: 'error.ai.title',
-  deps: 'error.deps.title',
-  hil: 'error.hil.title',
-  path: 'error.path.title',
-  internal: 'error.internal.title',
-};
-
-const ERROR_RECOVERY_KEYS: Readonly<Record<ErrorFamily, Keys>> = {
-  config: 'error.config.recovery',
-  license: 'error.license.recovery',
-  sandbox: 'error.sandbox.recovery',
-  ai: 'error.ai.recovery',
-  deps: 'error.deps.recovery',
-  hil: 'error.hil.recovery',
-  path: 'error.path.recovery',
-  internal: 'error.internal.recovery',
-};
-
 /** The catalog key holding an error family's title. */
 export function errorTitleKey(family: ErrorFamily): Keys {
-  return ERROR_TITLE_KEYS[family] ?? 'error.internal.title';
+  return `error.${family}.title`;
 }
 
 /** The catalog key holding an error family's recovery line. */
 export function errorRecoveryKey(family: ErrorFamily): Keys {
-  return ERROR_RECOVERY_KEYS[family] ?? 'error.internal.recovery';
+  return `error.${family}.recovery`;
 }
 
 export interface I18nValue {

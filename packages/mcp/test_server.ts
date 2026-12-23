@@ -6,7 +6,7 @@
 
 import { PassThrough } from 'node:stream';
 import { err, ok } from 'neverthrow';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createMCPServer,
   createStdioTransport,
@@ -170,6 +170,24 @@ describe('MCP server (P-357)', () => {
       () => ok(null)
     );
     expect(duplicate.isErr()).toBe(true);
+  });
+
+  it('speaks one JSON message per line, as MCP clients do', async () => {
+    const output = new PassThrough();
+    let written = '';
+    output.on('data', (chunk: unknown) => (written += String(chunk)));
+    const server = createMCPServer({ registry: registryWith(fakePorts()) });
+    const transport = createStdioTransport({
+      input: new PassThrough() as unknown as ReadableLike,
+      output: output as unknown as WritableLike,
+      handler: payload => server.handleFrame(payload),
+    });
+    const line = `${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' })}\n`;
+    transport.onData(line.slice(0, 12));
+    transport.onData(line.slice(12));
+    await vi.waitFor(() => expect(written.endsWith('\n')).toBe(true));
+    expect(written).not.toContain('Content-Length');
+    expect(JSON.parse(written)).toMatchObject({ jsonrpc: '2.0', id: 7 });
   });
 
   it('test_stdio_transport', async () => {

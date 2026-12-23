@@ -49,26 +49,28 @@ export interface UndoEntry {
 }
 
 /**
- * Last edit per path, newest wins.
- *
- * Keyed by path so repeated edits to one file collapse to a single undo step,
- * matching P-152's "short undo stack (last edit per path)".
+ * Last edit per path within a stage-bound git facade. Context wrappers may be
+ * recreated between tool calls, but the facade owns the actual stage identity.
  */
-const undoStack = new Map<string, UndoEntry>();
+let undoStacks = new WeakMap<ToolContext['git'], Map<string, UndoEntry>>();
+// Keep context-free inspection compatible: it shows the last edited stage only.
+let undoStack = new Map<string, UndoEntry>();
 
-/** The recorded undo entry for a path, if any. */
-export function getUndoEntry(path: string): UndoEntry | undefined {
-  return undoStack.get(path);
+/** Inspect a stage's entry, or the last edited stage when no context is given. */
+export function getUndoEntry(path: string, ctx?: ToolContext): UndoEntry | undefined {
+  return (ctx === undefined ? undoStack : undoStacks.get(ctx.git))?.get(path);
 }
 
 /** Drop all undo state. Test-only. */
 export function clearUndoStackForTests(): void {
-  undoStack.clear();
+  undoStacks = new WeakMap();
+  undoStack = new Map();
 }
 
-/** Snapshot the undo stack, newest-first per path, for the CLI/web. */
-export function listUndoEntries(): UndoEntry[] {
-  return [...undoStack.values()].sort((a, b) => a.path.localeCompare(b.path));
+/** Snapshot a stage's entries (last edited stage by default), sorted by path. */
+export function listUndoEntries(ctx?: ToolContext): UndoEntry[] {
+  const entries = ctx === undefined ? undoStack : undoStacks.get(ctx.git);
+  return [...(entries?.values() ?? [])].sort((a, b) => a.path.localeCompare(b.path));
 }
 
 /**
@@ -261,7 +263,10 @@ export async function applyConfigEdit(
     return err(written.error);
   }
 
-  undoStack.set(relativePath, { path: relativePath, before, after });
+  const entries = undoStacks.get(ctx.git) ?? new Map<string, UndoEntry>();
+  entries.set(relativePath, { path: relativePath, before, after });
+  undoStacks.set(ctx.git, entries);
+  undoStack = entries;
 
   return ok({
     path: relativePath,
@@ -286,7 +291,8 @@ export async function revertConfigEdit(
   const contained = assertWithinRoot(path, stageRoot);
   if (contained.isErr()) return err(contained.error);
   const relativePath = contained.value;
-  const entry = undoStack.get(relativePath);
+  const entries = undoStacks.get(ctx.git);
+  const entry = entries?.get(relativePath);
   if (entry === undefined) {
     return err({
       code: 'CONFIG_ERROR',
@@ -294,9 +300,18 @@ export async function revertConfigEdit(
       message: `No recorded edit to revert for ${relativePath}`,
     });
   }
+  const current = await readCurrent(ctx, relativePath);
+  if (current.isErr()) return err(current.error);
+  if (current.value !== entry.after) {
+    return err({
+      code: 'CONFIG_ERROR',
+      field: 'path',
+      message: `Refusing to revert ${relativePath}: content changed after the recorded edit`,
+    });
+  }
   const written = await writeCurrent(ctx, relativePath, entry.before);
   if (written.isErr()) return err(written.error);
-  undoStack.delete(relativePath);
+  entries?.delete(relativePath);
   return ok({
     path: relativePath,
     before: entry.after,

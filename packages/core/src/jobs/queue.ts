@@ -40,7 +40,16 @@ import {
 } from './types.js';
 
 const COLUMNS =
-  'id, kind, status, config_json, created_at, started_at, finished_at, result_json, error_json, lease_owner, lease_expires_at';
+  'id, kind, status, config_json, created_at, started_at, finished_at, result_json, error_json, lease_owner, lease_token, lease_expires_at';
+
+type JobClaim = JobRecord & { leaseToken: string };
+type StoredJob = JobRecord & { leaseToken?: string };
+
+function publicRecord(record: StoredJob): JobRecord {
+  const copy = { ...record };
+  delete copy.leaseToken;
+  return copy;
+}
 
 function detailOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -56,6 +65,22 @@ function refused(from: JobStatus, to: JobStatus, id: string): StitchError {
   };
 }
 
+function lostLease(id: string): StitchError {
+  return { code: 'ABORTED', message: `Job ${id} no longer has the current active lease.` };
+}
+
+function leaseDeadline(now: string, ttlMs: number): Result<string, StitchError> {
+  const date = new Date(Date.parse(now) + ttlMs);
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || !Number.isFinite(date.getTime())) {
+    return err({
+      code: 'CONFIG_ERROR',
+      field: 'lease.ttlMs',
+      message: 'A lease needs a valid expiry and a positive millisecond TTL.',
+    });
+  }
+  return ok(date.toISOString());
+}
+
 function parseJson(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'string' || value === '') return undefined;
   try {
@@ -68,7 +93,7 @@ function parseJson(value: unknown): Record<string, unknown> | undefined {
   }
 }
 
-function toRecord(row: SQLiteRow): JobRecord | undefined {
+function toRecord(row: SQLiteRow): StoredJob | undefined {
   const id = row['id'];
   const kind = row['kind'];
   const status = row['status'];
@@ -84,6 +109,7 @@ function toRecord(row: SQLiteRow): JobRecord | undefined {
   const startedAt = row['started_at'];
   const finishedAt = row['finished_at'];
   const leaseOwner = row['lease_owner'];
+  const leaseToken = row['lease_token'];
   const leaseExpiresAt = row['lease_expires_at'];
   const result = parseJson(row['result_json']);
   const error = parseJson(row['error_json']);
@@ -98,6 +124,7 @@ function toRecord(row: SQLiteRow): JobRecord | undefined {
     ...(typeof startedAt === 'string' ? { startedAt } : {}),
     ...(typeof finishedAt === 'string' ? { finishedAt } : {}),
     ...(typeof leaseOwner === 'string' ? { leaseOwner } : {}),
+    ...(typeof leaseToken === 'string' ? { leaseToken } : {}),
     ...(typeof leaseExpiresAt === 'string' ? { leaseExpiresAt } : {}),
   };
 }
@@ -135,6 +162,21 @@ export class JobQueue {
     if (this.#ready) return ok(undefined);
     try {
       this.#db.exec(PIPELINE_JOBS_TABLE_SQL);
+      const columns = dbAll(this.#db, `PRAGMA table_info(${JOBS_TABLE_NAME})`);
+      if (columns.isErr()) return err(columns.error);
+      if (!columns.value.some(column => column['name'] === 'lease_token')) {
+        const migrated = dbRun(
+          this.#db,
+          `ALTER TABLE ${JOBS_TABLE_NAME} ADD COLUMN lease_token TEXT`
+        );
+        if (migrated.isErr()) {
+          // Another connection can migrate after our inspection.
+          const fresh = dbAll(this.#db, `PRAGMA table_info(${JOBS_TABLE_NAME})`);
+          if (fresh.isErr() || !fresh.value.some(column => column['name'] === 'lease_token')) {
+            return err(migrated.error);
+          }
+        }
+      }
       this.#ready = true;
       return ok(undefined);
     } catch (cause: unknown) {
@@ -145,14 +187,20 @@ export class JobQueue {
     }
   }
 
-  /** Read one job by id. */
-  async get(id: string): Promise<Result<JobRecord | undefined, StitchError>> {
+  async #get(id: string): Promise<Result<StoredJob | undefined, StitchError>> {
     const ready = this.#ensureTable();
     if (ready.isErr()) return err(ready.error);
     const row = dbGet(this.#db, `SELECT ${COLUMNS} FROM ${JOBS_TABLE_NAME} WHERE id = ?`, id);
     if (row.isErr()) return err(row.error);
     if (row.value === null) return ok(undefined);
     return ok(toRecord(row.value));
+  }
+
+  /** Read one job by id. Claim tokens are only returned to workers that take a lease. */
+  async get(id: string): Promise<Result<JobRecord | undefined, StitchError>> {
+    return (await this.#get(id)).map(record =>
+      record === undefined ? undefined : publicRecord(record)
+    );
   }
 
   /** Add a job, `queued`. */
@@ -202,7 +250,14 @@ export class JobQueue {
     id: string,
     owner: string,
     ttlMs: number = this.#leaseTtlMs
-  ): Promise<Result<JobRecord | undefined, StitchError>> {
+  ): Promise<Result<JobClaim | undefined, StitchError>> {
+    if (owner.trim() === '') {
+      return err({
+        code: 'CONFIG_ERROR',
+        field: 'lease',
+        message: 'A lease needs a worker owner.',
+      });
+    }
     const ready = this.#ensureTable();
     if (ready.isErr()) return err(ready.error);
     const before = await this.get(id);
@@ -214,16 +269,21 @@ export class JobQueue {
       return err(refused(before.value.status, 'running', id));
     }
 
-    const startedAt = before.value.startedAt ?? this.#now();
-    const expiresAt = new Date(Date.parse(this.#now()) + Math.max(1, ttlMs)).toISOString();
+    const now = this.#now();
+    const startedAt = before.value.startedAt ?? now;
+    const expiresAt = leaseDeadline(now, ttlMs);
+    if (expiresAt.isErr()) return err(expiresAt.error);
+    const token = randomUUID();
     const claimed = dbRun(
       this.#db,
       `UPDATE ${JOBS_TABLE_NAME}
-          SET status = 'running', started_at = ?, lease_owner = ?, lease_expires_at = ?
+          SET status = 'running', started_at = ?, finished_at = NULL,
+              lease_owner = ?, lease_token = ?, lease_expires_at = ?
         WHERE id = ? AND status = ?`,
       startedAt,
       owner,
-      expiresAt,
+      token,
+      expiresAt.value,
       id,
       before.value.status
     );
@@ -240,20 +300,57 @@ export class JobQueue {
       owner,
       at: this.#now(),
     });
-    const after = await this.get(id);
+    const after = await this.#get(id);
     if (after.isErr()) return err(after.error);
-    return ok(after.value);
+    return ok(
+      after.value?.leaseToken === token ? { ...after.value, leaseToken: token } : undefined
+    );
+  }
+
+  /** Extend the current claim while work is active. An expired claim cannot renew. */
+  async renewLease(
+    id: string,
+    token: string,
+    ttlMs = this.#leaseTtlMs
+  ): Promise<Result<string, StitchError>> {
+    const ready = this.#ensureTable();
+    if (ready.isErr()) return err(ready.error);
+    const now = this.#now();
+    const expiresAt = leaseDeadline(now, ttlMs);
+    if (expiresAt.isErr()) return err(expiresAt.error);
+    const renewed = dbRun(
+      this.#db,
+      `UPDATE ${JOBS_TABLE_NAME} SET lease_expires_at = MAX(lease_expires_at, ?)
+       WHERE id = ? AND status = 'running' AND lease_token = ? AND lease_expires_at > ?`,
+      expiresAt.value,
+      id,
+      token,
+      now
+    );
+    if (renewed.isErr()) return err(renewed.error);
+    if (renewed.value.changes === 0) return err(lostLease(id));
+    const current = await this.#get(id);
+    if (current.isErr()) return err(current.error);
+    if (current.value?.leaseToken !== token || current.value.leaseExpiresAt === undefined)
+      return err(lostLease(id));
+    return ok(current.value.leaseExpiresAt);
   }
 
   /** Move a job to a terminal-or-paused status, guarded by the table. */
   async #settle(
     id: string,
     to: JobStatus,
-    detail: { result?: Record<string, unknown>; error?: Record<string, unknown> }
+    detail: {
+      result?: Record<string, unknown>;
+      error?: Record<string, unknown>;
+      worker?: boolean;
+      leaseToken?: string | undefined;
+      expiredAsOf?: string;
+    }
   ): Promise<Result<JobRecord, StitchError>> {
     const ready = this.#ensureTable();
     if (ready.isErr()) return err(ready.error);
-    const before = await this.get(id);
+    const before = await this.#get(id);
     if (before.isErr()) return err(before.error);
     if (before.value === undefined) {
       return err({ code: 'CONFIG_ERROR', field: 'id', message: `no job ${id}` });
@@ -263,40 +360,47 @@ export class JobQueue {
     }
 
     const at = this.#now();
-    // Two explicit statements rather than one built by interpolation: the SQL is
-    // the concurrency guard here, so it has to be readable at a glance.
+    const requireClaim = detail.worker === true || detail.leaseToken !== undefined;
+    if (
+      requireClaim &&
+      (detail.leaseToken === undefined || detail.leaseToken !== before.value.leaseToken)
+    ) {
+      return err(lostLease(id));
+    }
     const resultJson = detail.result === undefined ? null : JSON.stringify(detail.result);
     const errorJson = detail.error === undefined ? null : JSON.stringify(detail.error);
     const terminal = to === 'succeeded' || to === 'failed' || to === 'cancelled';
+    const keepLease = to === 'cancelling' ? 1 : 0;
 
-    const updated = terminal
-      ? dbRun(
-          this.#db,
-          `UPDATE ${JOBS_TABLE_NAME}
-              SET status = ?, finished_at = ?, result_json = COALESCE(?, result_json),
-                  error_json = COALESCE(?, error_json), lease_owner = NULL, lease_expires_at = NULL
-            WHERE id = ? AND status = ?`,
-          to,
-          at,
-          resultJson,
-          errorJson,
-          id,
-          before.value.status
-        )
-      : dbRun(
-          this.#db,
-          `UPDATE ${JOBS_TABLE_NAME}
-              SET status = ?, result_json = COALESCE(?, result_json),
-                  error_json = COALESCE(?, error_json), lease_owner = NULL, lease_expires_at = NULL
-            WHERE id = ? AND status = ?`,
-          to,
-          resultJson,
-          errorJson,
-          id,
-          before.value.status
-        );
+    const updated = dbRun(
+      this.#db,
+      `UPDATE ${JOBS_TABLE_NAME}
+          SET status = ?, finished_at = COALESCE(?, finished_at),
+              result_json = COALESCE(?, result_json), error_json = COALESCE(?, error_json),
+              lease_owner = CASE WHEN ? THEN lease_owner ELSE NULL END,
+              lease_token = CASE WHEN ? THEN lease_token ELSE NULL END,
+              lease_expires_at = CASE WHEN ? THEN lease_expires_at ELSE NULL END
+        WHERE id = ? AND status = ? AND lease_token IS ?
+          AND (? IS NULL OR lease_expires_at > ?)
+          AND (? IS NULL OR lease_expires_at <= ?)`,
+      to,
+      terminal ? at : null,
+      resultJson,
+      errorJson,
+      keepLease,
+      keepLease,
+      keepLease,
+      id,
+      before.value.status,
+      before.value.leaseToken ?? null,
+      requireClaim ? at : null,
+      at,
+      detail.expiredAsOf ?? null,
+      detail.expiredAsOf ?? null
+    );
     if (updated.isErr()) return err(updated.error);
     if (updated.value.changes === 0) {
+      if (requireClaim || detail.expiredAsOf !== undefined) return err(lostLease(id));
       // The row moved between the check and the update — report the CURRENT move.
       const now = await this.get(id);
       const actual = now.isOk() && now.value !== undefined ? now.value.status : before.value.status;
@@ -320,17 +424,19 @@ export class JobQueue {
   /** Mark a job succeeded, recording its result. */
   async finish(
     id: string,
-    result: Record<string, unknown> = {}
+    result: Record<string, unknown> = {},
+    leaseToken?: string
   ): Promise<Result<JobRecord, StitchError>> {
-    return this.#settle(id, 'succeeded', { result });
+    return this.#settle(id, 'succeeded', { result, leaseToken, worker: true });
   }
 
   /** Mark a job failed, recording why. */
   async fail(
     id: string,
-    error: Record<string, unknown> = {}
+    error: Record<string, unknown> = {},
+    leaseToken?: string
   ): Promise<Result<JobRecord, StitchError>> {
-    return this.#settle(id, 'failed', { error });
+    return this.#settle(id, 'failed', { error, leaseToken, worker: true });
   }
 
   /** A stop was requested (P-246); the run settles it to `cancelled` or `failed`. */
@@ -346,13 +452,29 @@ export class JobQueue {
   /** Waiting on a licence verdict or an HIL approval (P-160). */
   async pause(
     id: string,
-    reason: Record<string, unknown> = {}
+    reason: Record<string, unknown> = {},
+    leaseToken?: string
   ): Promise<Result<JobRecord, StitchError>> {
-    return this.#settle(id, 'paused', { error: reason });
+    return this.#settle(id, 'paused', { error: reason, leaseToken, worker: true });
+  }
+
+  /** Recover only a job whose lease is still expired when the update runs. */
+  async pauseExpired(id: string, now: string): Promise<Result<JobRecord | undefined, StitchError>> {
+    const paused = await this.#settle(id, 'paused', {
+      error: { reason: 'lease expired', sweptAt: now },
+      expiredAsOf: now,
+    });
+    if (
+      paused.isErr() &&
+      (paused.error.code === 'ABORTED' || paused.error.code === 'ILLEGAL_TRANSITION')
+    ) {
+      return ok(undefined);
+    }
+    return paused;
   }
 
   /** Take a `paused` or `failed` job back to `running` (P-240's re-entry). */
-  async resume(id: string, owner: string): Promise<Result<JobRecord | undefined, StitchError>> {
+  async resume(id: string, owner: string): Promise<Result<JobClaim | undefined, StitchError>> {
     return this.claim(id, owner);
   }
 
@@ -364,7 +486,7 @@ export class JobQueue {
   async pollReady(
     owner: string,
     opts: { limit?: number; kind?: string; ttlMs?: number } = {}
-  ): Promise<Result<JobRecord[], StitchError>> {
+  ): Promise<Result<JobClaim[], StitchError>> {
     const ready = this.#ensureTable();
     if (ready.isErr()) return err(ready.error);
     const limit = Math.max(1, Math.floor(opts.limit ?? 1));
@@ -378,12 +500,15 @@ export class JobQueue {
     );
     if (rows.isErr()) return err(rows.error);
 
-    const claimed: JobRecord[] = [];
+    const claimed: JobClaim[] = [];
     for (const row of rows.value) {
       const id = row['id'];
       if (typeof id !== 'string') continue;
       const won = await this.claim(id, owner, opts.ttlMs ?? this.#leaseTtlMs);
-      if (won.isErr()) return err(won.error);
+      if (won.isErr()) {
+        if (won.error.code === 'ILLEGAL_TRANSITION') continue;
+        return err(won.error);
+      }
       if (won.value !== undefined) claimed.push(won.value);
     }
     return ok(claimed);
@@ -402,12 +527,31 @@ export class JobQueue {
     const requeued = dbRun(
       this.#db,
       `UPDATE ${JOBS_TABLE_NAME}
-          SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL
-        WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+          SET status = 'queued', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
+        WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
       now
     );
     if (requeued.isErr()) return err(requeued.error);
     return ok(requeued.value.changes);
+  }
+
+  /** Return one batch of expired claims, independent of the history-list limit. */
+  async expiredRunning(asOf: string): Promise<Result<JobRecord[], StitchError>> {
+    const ready = this.#ensureTable();
+    if (ready.isErr()) return err(ready.error);
+    const rows = dbAll(
+      this.#db,
+      `SELECT ${COLUMNS} FROM ${JOBS_TABLE_NAME}
+       WHERE status = 'running' AND lease_expires_at <= ?
+       ORDER BY lease_expires_at ASC, id ASC LIMIT 200`,
+      asOf
+    );
+    return rows.map(records =>
+      records.flatMap(row => {
+        const record = toRecord(row);
+        return record === undefined ? [] : [publicRecord(record)];
+      })
+    );
   }
 
   /** Query jobs, newest first — the shape `stitch status` and the web history use. */
@@ -448,7 +592,7 @@ export class JobQueue {
     const records: JobRecord[] = [];
     for (const row of rows.value) {
       const record = toRecord(row);
-      if (record !== undefined) records.push(record);
+      if (record !== undefined) records.push(publicRecord(record));
     }
     return ok(records);
   }
@@ -463,23 +607,33 @@ export class JobQueue {
    */
   async setStageStatus(
     id: string,
-    stageStatus: Record<string, unknown> | null
+    stageStatus: Record<string, unknown> | null,
+    leaseToken?: string
   ): Promise<Result<void, StitchError>> {
     const ready = this.#ensureTable();
     if (ready.isErr()) return err(ready.error);
     const written = dbRun(
       this.#db,
-      `UPDATE ${JOBS_TABLE_NAME} SET stage_status = ? WHERE id = ?`,
+      `UPDATE ${JOBS_TABLE_NAME} SET stage_status = ? WHERE id = ?
+        AND ((? IS NULL AND status IN ('queued', 'paused')) OR
+             (status = 'running' AND lease_token = ? AND lease_expires_at > ?))`,
       stageStatus === null ? null : JSON.stringify(stageStatus),
-      id
+      id,
+      leaseToken ?? null,
+      leaseToken ?? null,
+      this.#now()
     );
     if (written.isErr()) return err(written.error);
     if (written.value.changes === 0) {
-      return err({
-        code: 'CONFIG_ERROR',
-        field: 'id',
-        message: `JobQueue.setStageStatus: no job ${id}`,
-      });
+      const record = await this.get(id);
+      if (record.isErr()) return err(record.error);
+      return record.value === undefined
+        ? err({
+            code: 'CONFIG_ERROR',
+            field: 'id',
+            message: `JobQueue.setStageStatus: no job ${id}`,
+          })
+        : err(lostLease(id));
     }
     return ok(undefined);
   }

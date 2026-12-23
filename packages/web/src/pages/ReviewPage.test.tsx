@@ -1,157 +1,179 @@
-// P-218 — ReviewPage gate tests. `blockers` is injected until P-219/220/221
-// wire the real panels; approve/reject endpoints are client contracts.
+// The decision page: what a proposal shows, and what each answer sends.
 
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
-import { MemoryRouter, Routes, Route } from 'react-router';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-import { ReviewPage } from './ReviewPage.js';
-import { useSourcesStore } from '../store/selection.js';
+import type { MergeState, ProposedDiff } from '@repo-stitcher/shared';
 import { useRunStore } from '../store/run.js';
-import { useSandboxStore } from '../store/sandbox.js';
+import { PROPOSAL, REVIEW } from '../test/fixtures.js';
+import { Refusal, serve } from '../test/server.js';
+import { ReviewPage } from './ReviewPage.js';
 
-const SOURCE_A = { id: 'r1', kind: 'local' as const, path: '/tmp/rA', status: 'ready' as const };
-const SOURCE_B = { id: 'r2', kind: 'local' as const, path: '/tmp/rB', status: 'ready' as const };
+const EMPTY_DEPS = {
+  conflicts: [],
+  dependencyCount: { direct: 0, dev: 0, peer: 0, total: 0 },
+  lockfile: null,
+};
 
-const fetchMock = vi.fn();
-
-function mockDispatch(): void {
-  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/api/merge/approve')) {
-      return { ok: true, json: async () => ({ files: 3, deps: [], licenses: [] }) };
-    }
-    if (url.includes('/api/merge/reject')) {
-      return { ok: true, json: async () => ({}) };
-    }
-    // proposed-diff (DiffViewer internals are not under test here)
-    return { ok: true, json: async () => ({ files: [] }) };
+function open(
+  answers: Record<string, unknown> = {},
+  run: MergeState = REVIEW,
+  proposal: ProposedDiff = PROPOSAL
+) {
+  useRunStore.getState().setRun(run);
+  const server = serve({
+    '/api/merge/proposed-diff': proposal,
+    '/api/deps/report': EMPTY_DEPS,
+    '/api/merge/approve': { files: 3, deps: [], licenses: [] },
+    '/api/merge/reject': {},
+    '/api/merge/revise': { ...REVIEW, phase: 'revising' },
+    ...answers,
   });
-}
-
-function seedStores(): void {
-  const s = useSourcesStore.getState();
-  s.addSource('A', SOURCE_A);
-  s.addSource('B', SOURCE_B);
-  s.setSelection('A', ['a.ts', 'shared.ts']);
-  s.setSelection('B', ['shared.ts', 'b.ts']);
-}
-
-function renderPage(blockers?: readonly string[]): void {
   render(
     <MemoryRouter initialEntries={['/review']}>
       <Routes>
-        <Route
-          path="/review"
-          element={<ReviewPage {...(blockers !== undefined ? { blockers } : {})} />}
-        />
-        <Route path="/results" element={<p>Results screen</p>} />
-        <Route path="/select" element={<p>Select screen</p>} />
+        <Route path="/review" element={<ReviewPage />} />
+        <Route path="/results" element={<p>Results page</p>} />
+        <Route path="/stitch" element={<p>Run page</p>} />
       </Routes>
     </MemoryRouter>
   );
+  return server;
 }
 
-async function approveThroughConfirm(): Promise<void> {
-  fireEvent.click(screen.getByRole('button', { name: /Approve & Create C/ }));
-  fireEvent.click(screen.getByRole('button', { name: /Confirm & Create C/ }));
-}
+const button = (name: string | RegExp) => screen.findByRole('button', { name });
+const answerDialog = async (name: string) =>
+  fireEvent.click(await within(screen.getByRole('dialog')).findByRole('button', { name }));
 
-function postedBody(callIndex: number): Record<string, unknown> {
-  const call = fetchMock.mock.calls[callIndex] as [RequestInfo | URL, RequestInit?];
-  return JSON.parse(String(call[1]?.body)) as Record<string, unknown>;
-}
-
-describe('ReviewPage', () => {
-  beforeEach(() => {
-    useSourcesStore.getState().reset();
-    useRunStore.getState().reset();
-    // P-221: clear sandbox state so cross-file store leaks cannot block approve.
-    useSandboxStore.getState().reset();
-    fetchMock.mockReset();
-    vi.stubGlobal('fetch', fetchMock);
-    mockDispatch();
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
-  });
-
-  it('approve posts include exclude', async () => {
-    seedStores();
-    renderPage();
-    await approveThroughConfirm();
-    expect(fetchMock).toHaveBeenCalledTimes(2); // proposed-diff + approve
-    const body = postedBody(1);
-    expect(body).toEqual({ include: ['a.ts', 'b.ts', 'shared.ts'], exclude: [], note: '' });
-  });
-
-  it('reject posts reason', async () => {
-    seedStores();
-    renderPage();
-    fireEvent.change(screen.getByLabelText('Rejection reason'), {
-      target: { value: 'license policy denies GPL' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Reject merge' }));
-    await screen.findByRole('alert');
-    const rejectCall = fetchMock.mock.calls.find(c =>
-      String(c[0]).includes('/api/merge/reject')
-    ) as [RequestInfo | URL, RequestInit?];
-    expect(JSON.parse(String(rejectCall[1]?.body))).toEqual({
-      reason: 'license policy denies GPL',
-    });
-    expect(screen.getByText(/Merge rejected — license policy denies GPL/)).toBeTruthy();
-  });
-
-  it('blocking blocks approve', () => {
-    seedStores();
-    renderPage(['GPL license conflict']);
-    const approve = screen.getByRole('button', { name: /Approve & Create C/ }) as HTMLButtonElement;
-    expect(approve.disabled).toBe(true);
-    expect(screen.getByRole('alert').textContent).toContain('Blocked: GPL license conflict');
-  });
-
-  it('per file exclude', async () => {
-    seedStores();
-    renderPage();
-    fireEvent.click(screen.getByLabelText('shared.ts'));
-    expect(screen.getByTestId('review-counts').textContent).toContain('2 to merge · 1 excluded');
-    await approveThroughConfirm();
-    const body = postedBody(1);
-    expect(body.include).toEqual(['a.ts', 'b.ts']);
-    expect(body.exclude).toEqual(['shared.ts']);
-  });
-
-  it('routes on success', async () => {
-    seedStores();
-    renderPage();
-    await approveThroughConfirm();
-    expect(await screen.findByText('Results screen')).toBeTruthy();
-  });
+beforeEach(() => useRunStore.getState().reset());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
 });
 
-describe('ReviewPage plumbing', () => {
-  beforeEach(() => {
-    useSourcesStore.getState().reset();
-    useRunStore.getState().reset();
-    useSandboxStore.getState().reset();
+describe('ReviewPage', () => {
+  it('shows what was asked, what the agent says, and every kind of evidence', async () => {
+    open();
+    expect(await screen.findByText('Dates are long now.')).toBeTruthy();
+    expect(screen.getByText('Long dates')).toBeTruthy();
+    expect(screen.getByText(/2 files copied, 3 files written/)).toBeTruthy();
+    expect(screen.getAllByRole('tab').map(tab => tab.getAttribute('data-tab'))).toEqual([
+      'changes',
+      'files',
+      'deps',
+      'licences',
+      'checks',
+      'origins',
+    ]);
   });
 
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
-  });
-
-  it('empty sources render the placeholder', () => {
-    vi.stubGlobal('fetch', fetchMock);
-    render(
-      <MemoryRouter initialEntries={['/review']}>
-        <Routes>
-          <Route path="/review" element={<ReviewPage />} />
-        </Routes>
-      </MemoryRouter>
+  it('creates nothing until the question is answered', async () => {
+    const server = open();
+    fireEvent.click(await button('Create repository'));
+    expect(server.sent('/api/merge/approve')).toEqual([]);
+    await answerDialog('Create repository');
+    await waitFor(() =>
+      expect(server.sent('/api/merge/approve')).toEqual([{ include: [], exclude: [], note: '' }])
     );
-    expect(screen.getByText(/review the proposed merge/)).toBeTruthy();
+  });
+
+  it('asks for an update, not an approval, once a file is left out', async () => {
+    const server = open();
+    fireEvent.click(await screen.findByLabelText('Keep repo-a/test/new.test.js'));
+    expect(((await button('Create repository')) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(await button('Update without 1 file'));
+    await answerDialog('Update and test again');
+    await waitFor(() =>
+      expect(server.sent('/api/merge/revise')).toEqual([{ exclude: ['repo-a/test/new.test.js'] }])
+    );
+    expect(await screen.findByRole('heading', { name: 'Changing the proposal' })).toBeTruthy();
+  });
+
+  it('sends feedback to the agent, and refuses an empty request', async () => {
+    const server = open();
+    fireEvent.click(await button('Ask for changes'));
+    const send = within(screen.getByRole('dialog')).getByRole('button', {
+      name: 'Send to the agent',
+    }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('What should change?'), {
+      target: { value: '  Use short months ' },
+    });
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(server.sent('/api/merge/revise')).toEqual([{ feedback: 'Use short months' }])
+    );
+  });
+
+  it('discards with a reason, or says that none was given', async () => {
+    const server = open();
+    fireEvent.click(await button('Discard'));
+    await answerDialog('Discard proposal');
+    await waitFor(() =>
+      expect(server.sent('/api/merge/reject')).toEqual([{ reason: 'No reason given' }])
+    );
+  });
+
+  it('keeps the question open with the message when the server refuses', async () => {
+    open({ '/api/merge/approve': new Refusal(409, 'There is no proposal waiting.') });
+    fireEvent.click(await button('Create repository'));
+    await answerDialog('Create repository');
+    expect((await screen.findByRole('alert')).textContent).toContain('no proposal waiting');
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('Keep reviewing'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('says when a revision was undone', async () => {
+    open({}, REVIEW, { ...PROPOSAL, problem: 'That revision was undone.' });
+    expect(await screen.findByText(/undone. This is the proposal from before it/)).toBeTruthy();
+  });
+
+  it('blocks creation while a dependency still needs a choice', async () => {
+    open({
+      '/api/deps/report': {
+        ...EMPTY_DEPS,
+        conflicts: [
+          {
+            package: 'react',
+            type: 'version',
+            values: { A: '^18', B: '^19' },
+            status: 'needs-attention',
+            severity: 'error',
+            suggestedResolution: '^19',
+          },
+        ],
+      },
+    });
+    await screen.findByText(/choose a version of react/);
+    expect(((await button('Create repository')) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('offers no revision when no agent worked on it', async () => {
+    const files = PROPOSAL.files.filter(file => file.origin === 'generated');
+    open({}, REVIEW, { files, carried: PROPOSAL.carried });
+    await button('Create repository');
+    expect(screen.queryByRole('button', { name: 'Ask for changes' })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /^Keep/ })).toBeNull();
+  });
+
+  it('lets a failed read be tried again', async () => {
+    let fail = true;
+    open({
+      '/api/merge/proposed-diff': () => (fail ? new Refusal(500, 'Disk error') : PROPOSAL),
+    });
+    expect((await screen.findByRole('alert')).textContent).toContain('Disk error');
+    fail = false;
+    fireEvent.click(await button('Try again'));
+    expect(await screen.findByText('Dates are long now.')).toBeTruthy();
+  });
+
+  it('follows the run to its result, and points elsewhere when nothing waits', async () => {
+    open({}, { ...REVIEW, phase: 'publishing' });
+    expect(screen.getByRole('heading', { name: 'Creating the repository' })).toBeTruthy();
+    useRunStore.getState().apply({ type: 'phase', phase: 'published' });
+    expect(await screen.findByText('Results page')).toBeTruthy();
+    cleanup();
+    open({}, { ...REVIEW, phase: 'idle' });
+    expect(screen.getByRole('link', { name: 'Go to Run' })).toBeTruthy();
   });
 });

@@ -3,6 +3,7 @@ import { CORE_NAME } from '@repo-stitcher/core';
 export const CLI_NAME = '@repo-stitcher/cli';
 export { CORE_NAME };
 import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 // Imported (not just re-exported): a `export … from` does not create a local binding,
 // and the direct-invocation guard below needs to call it.
 import { main } from './cli.js';
@@ -51,7 +52,8 @@ export type { GlobalOptions, RawGlobalFlags } from './globals.js';
 // `import` — breaking this package's own tests and every sibling that imports the
 // barrel — so the guard is load-bearing, not decorative.
 const invokedDirectly =
-  process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
+  import.meta.main ||
+  (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1]));
 if (invokedDirectly) {
   void main().then(code => {
     process.exitCode = code;

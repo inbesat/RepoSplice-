@@ -17,6 +17,7 @@
 import { ok, err, type Result } from 'neverthrow';
 import { stitchErrorMessage, type StitchError } from '../result/index.js';
 import { parseYaml, stringifyYaml } from '../util/yaml.js';
+import { parseIni, stringifyIni } from '../util/ini.js';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import type { ConfigFormat } from './types.js';
 
@@ -78,7 +79,7 @@ export function stripJsonComments(text: string): string {
   return out;
 }
 
-/** Parse an INI/env document into a flat string map. */
+/** Parse an env document into a flat string map. */
 function parseKeyValue(text: string): Record<string, string> {
   const out: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const raw of text.split('\n')) {
@@ -95,7 +96,7 @@ function parseKeyValue(text: string): Record<string, string> {
   return out;
 }
 
-/** Render a flat string map back to INI/env text, preserving comments/order. */
+/** Render an env map, preserving comments/order but not deleted keys. */
 function stringifyKeyValue(original: string, value: Record<string, string>): string {
   const known = new Set(Object.keys(value));
   const seen = new Set<string>();
@@ -111,10 +112,11 @@ function stringifyKeyValue(original: string, value: Record<string, string>): str
       continue;
     }
     const key = line.slice(0, eq).trim();
-    if (key === '' || !known.has(key)) {
+    if (key === '') {
       out.push(raw);
       continue;
     }
+    if (!known.has(key)) continue;
     seen.add(key);
     out.push(`${key}=${value[key] ?? ''}`);
   }
@@ -156,8 +158,9 @@ export function parseConfig(
       return parsed.isErr() ? err(parseFailure(path, stitchErrorMessage(parsed.error))) : parsed;
     }
     case 'env':
-    case 'ini':
       return ok(parseKeyValue(text));
+    case 'ini':
+      return parseIni(text);
   }
 }
 
@@ -188,8 +191,9 @@ export function serializeConfig(
         : ok(text.value);
     }
     case 'env':
-    case 'ini':
       return ok(stringifyKeyValue(original, value as Record<string, string>));
+    case 'ini':
+      return stringifyIni(value as Record<string, unknown>);
   }
 }
 

@@ -31,11 +31,13 @@ You need to combine code from multiple repositories into one. Today, that means:
 
 **RepoSplice** automates the entire multi-repo merge workflow:
 
-```
-stitch merge --from A:src/auth --from B:src/dashboard --out C
+```bash
+stitch add ./repo-a 'src/**'
+stitch add ./repo-b 'src/**'
+stitch merge --out C
 ```
 
-In minutes, you get a **repo C** that compiles, runs, passes tests, and has clear legal provenance — ready to ship.
+Docker builds and tests the result, then you review the changes and approve them. Nothing is written to `--out` before that. The local Node workflow preserves the selected Git history and writes `CREDITS.md`, a CycloneDX SBOM, and `checksums.sha256`.
 
 ---
 
@@ -46,7 +48,7 @@ In minutes, you get a **repo C** that compiles, runs, passes tests, and has clea
 | 🎯 **Smart File Selection** | Select exactly the files you need — RepoSplice automatically resolves the full dependency closure (transitive imports). |
 | 🔀 **History-Preserving Merge** | Uses `git filter-repo` + subtree merge so `git log` and `git blame` work perfectly in the output repo. |
 | 📦 **Manifest Merge** | Parses and unions `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod` — flags semver collisions and suggests resolutions. |
-| ⚖️ **License Compliance** | Scans declared licenses, normalizes to SPDX, checks compatibility (permissive vs copyleft), and blocks risky combinations. |
+| ⚖️ **License Compliance** | Reads the license each repository declares, normalizes it to SPDX, checks compatibility (permissive vs copyleft), and stops risky combinations. The packages they depend on are not checked. |
 | 🤖 **AI Agent Loop** | An AI loop auto-fixes mechanical issues (deps, configs, file moves) and proposes new bridging code for human approval. |
 | 🐳 **Sandbox Verification** | Spins up Docker containers to `install → build → test` the merged repo — green means it works. |
 | 📜 **Full Provenance** | Generates `CREDITS.md`, CycloneDX SBOM, and git notes — every file in C is traceable to its origin. |
@@ -91,6 +93,8 @@ RepoSplice/
 ├── packages/
 │   ├── core/          # All business logic — zero UI deps
 │   ├── cli/           # Terminal interface + Elysia server
+│   ├── mcp/           # MCP server for AI clients
+│   ├── shared/        # Types the server and the dashboard share
 │   └── web/           # React dashboard (Vite + Tailwind)
 ├── docker/            # Sandbox Dockerfiles
 ├── docs/              # Generated documentation
@@ -120,8 +124,9 @@ cd RepoSplice-
 # Install dependencies
 bun install
 
-# Verify your environment
-bun run stitch doctor
+# Build the CLI and the dashboard, then verify your environment
+bun run build:all
+bun packages/cli/dist/index.js doctor
 ```
 
 ### Usage
@@ -130,18 +135,20 @@ bun run stitch doctor
 
 ```bash
 # Initialize a new stitch project
-stitch init my-project
+stitch init
 
 # Add source repos with path selection
-stitch add A owner/repo-a@main --paths src/auth,src/utils
-stitch add B owner/repo-b@main --paths src/dashboard
+stitch add ./repo-a 'src/**'
+stitch add ./repo-b 'src/**'
 
 # Run the merge
-stitch merge
+stitch merge --out stitch-out
 
 # Check status
 stitch status
 ```
+
+The local merge driver expects two Git repositories with root `package.json` files. Include build inputs and tests in the selected paths. `--dry-run` performs sandbox verification without publishing the output. Use `--offline` with a locally available sandbox image and a selection that can build without installing packages from a registry.
 
 #### Web UI — Visual Merge Wizard
 
@@ -152,13 +159,17 @@ stitch serve
 # Opens at http://localhost:3434
 ```
 
-The web UI provides:
-- **Repo Picker** — select repos, branches, and paths visually
-- **File Tree** — browse and cherry-pick files with dependency highlighting
-- **AI Thinking Stream** — watch the AI agent loop in real-time
-- **Diff Viewer** — review AI-proposed changes with Accept/Reject gates
-- **License Panel** — see compatibility at a glance
-- **Sandbox Results** — live build/test output
+The dashboard follows one run from start to finish:
+
+1. **Source**: choose a base repository (A) and a donor (B), from GitHub or this computer.
+2. **Files**: pick the files to take from each.
+3. **Run**: describe the feature you want, or leave it empty to only combine the files. Progress is live.
+4. **Review**: read the diff, the test results and the licenses. Leave a file out, ask for a change, discard, or approve.
+5. **Result**: find the new repository, its CREDITS, SBOM and checksums.
+
+A feature request needs an AI provider and a model, set in Settings. Set its key in the environment where the server runs. The dashboard never asks for it.
+
+The container has no network access by default. If the merged project has npm dependencies, turn on "Let the container download packages" in Settings. Only the install step gets network access.
 
 ---
 
@@ -169,9 +180,8 @@ The web UI provides:
 | **Runtime** | Bun (TypeScript) |
 | **CLI** | Commander.js + Ink (React TUI) |
 | **HTTP/WS** | Elysia |
-| **Frontend** | React 18 + Vite + Tailwind CSS |
-| **State** | Zustand + TanStack Query |
-| **Components** | Radix UI Primitives |
+| **Frontend** | React 19 + Vite + Tailwind CSS |
+| **State** | Zustand |
 | **Database** | SQLite (bun:sqlite) |
 | **Git** | simple-git + git-filter-repo |
 | **GitHub** | Octokit |

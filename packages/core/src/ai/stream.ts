@@ -100,6 +100,14 @@ export async function* streamChat(
       // Terminal non-stop reason (tool_calls / length / content_filter / error):
       // flush merged tool calls, yield done with this response's usage, stop.
       const finishReason = response.finishReason;
+      // The SDK providers report a failed call as an `error` response and keep the
+      // cause on `lastError`. Surface it, or retry, failover and the user all see
+      // a run that merely "stopped".
+      const cause = (provider as { lastError?: ProviderError | null }).lastError;
+      if (finishReason === 'error' && cause) {
+        yield emit({ type: 'error', error: cause });
+        return;
+      }
       if (finishReason && finishReason !== 'stop') {
         yield* flushToolCalls();
         yield emit({ type: 'done', finishReason, usage: response.usage });

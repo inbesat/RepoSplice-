@@ -1,11 +1,11 @@
 // P-357 - the MCP transports.
 //
-// Two ways in: stdio for local clients (the framing is the same
-// `Content-Length: N\r\n\r\n{json}` the language-server world uses) and HTTP
-// for remote ones, served by Elysia (P-043). Both are thin: they move bytes and
+// Two ways in: stdio for local clients (one JSON message per line, as MCP
+// specifies) and HTTP for remote ones, served by Elysia (P-043). Both are thin: they move bytes and
 // hand complete JSON payloads to the server, which owns the protocol.
 
 import { Elysia } from 'elysia';
+import type { ProgressNotification } from './progress.js';
 import type { JsonRpcResponse } from './server.js';
 
 /** What a transport needs from the server. */
@@ -43,9 +43,9 @@ export interface StdioTransportOptions {
 /**
  * The stdio transport.
  *
- * Reads are framed by `Content-Length`; a partial frame waits for more bytes
- * and a header that cannot be parsed drops the buffer rather than throwing.
- * Any reply goes back out as one framed message.
+ * MCP puts one JSON message on each line. Older clients of this server used
+ * `Content-Length` frames, so those are still read, and replies follow whichever
+ * form the client last used. A partial message waits for more bytes.
  */
 export class StdioTransport implements Transport {
   readonly kind = 'stdio' as const;
@@ -54,6 +54,7 @@ export class StdioTransport implements Transport {
   private readonly handler: FrameHandler;
   private buffer = '';
   private started = false;
+  private framed = false;
 
   constructor(options: StdioTransportOptions) {
     this.input = options.input ?? (process.stdin as unknown as ReadableLike);
@@ -74,15 +75,25 @@ export class StdioTransport implements Transport {
     this.buffer = '';
   }
 
-  /** Write one framed reply. */
-  send(response: JsonRpcResponse): void {
-    this.output.write(encodeFrame(response));
+  /** Write one reply or notification. */
+  send(message: JsonRpcResponse | ProgressNotification): void {
+    this.output.write(this.framed ? encodeFrame(message) : `${JSON.stringify(message)}\n`);
   }
 
   /** Feed raw bytes; complete frames are dispatched. Exposed for the tests. */
   onData(chunk: string): void {
     this.buffer += chunk;
     for (;;) {
+      this.buffer = this.buffer.replace(/^[\r\n]+/, '');
+      if (this.buffer.startsWith('{') || this.buffer.startsWith('[')) {
+        const end = this.buffer.indexOf('\n');
+        if (end < 0) return;
+        const line = this.buffer.slice(0, end);
+        this.buffer = this.buffer.slice(end + 1);
+        this.framed = false;
+        void this.dispatch(line);
+        continue;
+      }
       const headerEnd = this.buffer.indexOf('\r\n\r\n');
       if (headerEnd < 0) return;
       const header = this.buffer.slice(0, headerEnd);
@@ -97,6 +108,7 @@ export class StdioTransport implements Transport {
       if (this.buffer.length < start + length) return;
       const body = this.buffer.slice(start, start + length);
       this.buffer = this.buffer.slice(start + length);
+      this.framed = true;
       void this.dispatch(body);
     }
   }

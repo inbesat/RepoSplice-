@@ -31,7 +31,7 @@ const TEMPLATE = join(REPO_ROOT, 'templates', 'github-build.yml');
 
 /** A fake Octokit seam: records the dispatch and answers a scripted run. */
 function makeFakeTriggerClient(
-  verdict: { conclusion?: string | null; status?: string; runId?: number } = {}
+  verdict: { conclusion?: string | null; status?: string; runId?: number; name?: string } = {}
 ): {
   client: SandboxTriggerClient;
   dispatched: { owner: string; repo: string; workflowId: string; ref: string }[];
@@ -45,6 +45,7 @@ function makeFakeTriggerClient(
     head_branch: 'main',
     status: verdict.status ?? 'completed',
     conclusion: verdict.conclusion ?? 'success',
+    name: verdict.name ?? 'sandbox:job-1',
     html_url: 'https://example.test/run/42',
   };
   const client: SandboxTriggerClient = {
@@ -151,14 +152,58 @@ describe('P-175 fallback', () => {
       { owner: 'acme', repo: 'child-c', workflowId: DEFAULT_WORKFLOW_FILE, ref: 'main' },
     ]);
 
-    // A run that never completed is a timeout, NOT a fabricated verdict.
-    const unfinished = makeFakeTriggerClient({ status: 'in_progress', conclusion: null });
-    const timedOut = await runViaGitHubActions('node', '/staged/c', 'build', {
-      ...GITHUB_OPTS,
-      client: unfinished.client,
+    // An in-flight run is polled until it completes, not treated as a timeout.
+    let polls = 0;
+    const polling = makeFakeTriggerClient({ status: 'in_progress', conclusion: null });
+    polling.client.rest.actions.listWorkflowRunsForRepo = async () => {
+      polls += 1;
+      return {
+        data: {
+          workflow_runs: [
+            {
+              id: 42,
+              head_sha: SHA,
+              head_branch: 'main',
+              status: polls > 1 ? 'completed' : 'in_progress',
+              conclusion: polls > 1 ? 'success' : null,
+              html_url: 'https://example.test/run/42',
+              name: 'sandbox:job-1',
+            },
+          ],
+        },
+        headers: {},
+        status: 200,
+      };
+    };
+    polling.client.rest.actions.getWorkflowRun = async () => ({
+      data: {
+        id: 42,
+        head_sha: SHA,
+        head_branch: 'main',
+        status: polls > 1 ? 'completed' : 'in_progress',
+        conclusion: polls > 1 ? 'success' : null,
+        html_url: 'https://example.test/run/42',
+        name: 'sandbox:job-1',
+      },
+      headers: {},
+      status: 200,
     });
-    expect(timedOut.isErr()).toBe(true);
-    if (timedOut.isErr()) expect(timedOut.error.code).toBe('SANDBOX_TIMEOUT');
+    const completed = await runViaGitHubActions('node', '/staged/c', 'build', {
+      ...GITHUB_OPTS,
+      client: polling.client,
+    });
+    expect(completed.isOk()).toBe(true);
+    expect(polls).toBeGreaterThan(1);
+
+    const apiFailure = makeFakeTriggerClient({});
+    apiFailure.client.rest.actions.listWorkflowRunsForRepo = async () => {
+      throw Object.assign(new Error('API unavailable'), { status: 503 });
+    };
+    const failedPoll = await runViaGitHubActions('node', '/staged/c', 'build', {
+      ...GITHUB_OPTS,
+      client: apiFailure.client,
+    });
+    expect(failedPoll.isErr() && failedPoll.error.code).toBe('GITHUB_API_ERROR');
 
     // A failing run still yields a verdict (not an error).
     const failed = makeFakeTriggerClient({ conclusion: 'failure' });
@@ -253,6 +298,10 @@ describe('P-175 fallback', () => {
 
   it('renders the committed workflow template', async () => {
     const template = await readFile(TEMPLATE, 'utf8');
+    expect(template).toContain('run-name: sandbox:${{ inputs.job_id }}');
+    expect(template).toContain('job_id:');
+    expect(template).toContain('sha:');
+    expect(template).toContain('ref: ${{ inputs.sha }}');
     const rendered = renderWorkflow(template, {
       jobId: 'job-9',
       ecosystem: 'go',

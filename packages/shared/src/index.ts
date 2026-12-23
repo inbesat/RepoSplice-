@@ -63,12 +63,96 @@ export interface MergeSummary {
   readonly files: number;
   readonly deps: string[];
   readonly licenses: string[];
+  readonly outputPath?: string;
+  /** The job that produced it, once the run is recorded. */
+  readonly jobId?: string;
+  /** Why the last revision was undone, when it was. */
+  readonly problem?: string;
 }
 
 /** Body: the A/B selections (sorted repo-relative paths, ADR-099). */
 export interface MergeRunRequest {
   readonly selectionA: readonly string[];
   readonly selectionB: readonly string[];
+  readonly sourceA?: string;
+  readonly sourceB?: string;
+  /** The feature to build. Absent combines the files as they are. */
+  readonly prompt?: string;
+}
+
+/** Body: change a proposal that is waiting for review. */
+export interface MergeReviseRequest {
+  readonly feedback?: string;
+  readonly exclude?: readonly string[];
+}
+
+export type MergePhase =
+  | 'idle'
+  | 'running'
+  | 'review'
+  | 'revising'
+  | 'publishing'
+  | 'published'
+  | 'rejected'
+  | 'cancelled'
+  | 'failed';
+
+export type StageStatus =
+  'pending' | 'running' | 'passed' | 'failed' | 'skipped' | 'paused' | 'rolled-back';
+
+/** One line of a run's activity log, in arrival order. */
+export type ActivityEvent =
+  | { readonly type: 'reasoning'; readonly id: string; readonly text: string }
+  | {
+      readonly type: 'tool';
+      readonly id: string;
+      readonly toolName: string;
+      readonly args: Readonly<Record<string, unknown>>;
+      readonly status: 'running' | 'done' | 'failed';
+      readonly summary?: string;
+    }
+  | { readonly type: 'note'; readonly id: string; readonly text: string };
+
+/** What the merge socket topic carries. */
+export type MergeStreamEvent =
+  | ActivityEvent
+  | { readonly type: 'progress'; readonly step: string; readonly status: string }
+  | { readonly type: 'phase'; readonly phase: MergePhase };
+
+/** The dashboard's one active run, so a reload can pick it up again. */
+export interface MergeState {
+  readonly phase: MergePhase;
+  readonly jobId?: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly request?: MergeRunRequest;
+  readonly stages: Readonly<Record<string, string>>;
+  readonly activity: readonly ActivityEvent[];
+  readonly summary?: MergeSummary;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly reason?: string;
+}
+
+/** One file of a proposal that the merge wrote itself. */
+export interface ProposedFile {
+  readonly path: string;
+  readonly kind: 'add' | 'modify' | 'delete';
+  readonly origin: 'agent' | 'generated';
+  readonly oldText?: string;
+  readonly newText?: string;
+  readonly omitted?: boolean;
+}
+
+export interface ProposedDiff {
+  readonly files: readonly ProposedFile[];
+  readonly carried: readonly { readonly path: string; readonly source: 'A' | 'B' }[];
+  readonly agent?: {
+    readonly prompt: string;
+    readonly summary: string;
+    readonly model: string;
+    readonly tokens: number;
+  };
+  readonly problem?: string;
 }
 
 /** Body: approve a proposal and create repo C. */
@@ -89,34 +173,46 @@ export type ThemeChoice = 'light' | 'dark' | 'auto';
 /** The three license policy lists (P-220). */
 export type LicenseListName = 'allow' | 'warn' | 'deny';
 
-/** Effective settings as the web renders them. Optional fields default. */
+export type AgentProvider = 'anthropic' | 'openrouter' | 'openai' | 'ollama';
+
+/** Effective settings. `keys` says which are set and never carries a value. */
 export interface SettingsData {
-  readonly model?: string;
-  readonly maxTokens?: number;
-  readonly streaming?: boolean;
-  readonly theme?: ThemeChoice;
-  readonly licensePolicy?: Readonly<Record<LicenseListName, readonly string[]>>;
-  readonly timeoutSec?: number;
-  readonly memory?: string;
-  readonly offline?: boolean;
-  /** Provider-key set status (true = configured). NEVER carries values. */
-  readonly keys?: Readonly<Record<string, boolean>>;
-  /** P-234 extension: the chosen UI locale. */
-  readonly locale?: string;
+  readonly agent: {
+    readonly provider?: AgentProvider;
+    readonly model?: string;
+    readonly maxTokens: number;
+    readonly maxCostUsd: number;
+    /** Whether a feature request can run now, and with what. */
+    readonly ready: boolean;
+    readonly using?: { readonly provider: AgentProvider; readonly model: string };
+    readonly reason?: string;
+  };
+  readonly ollamaUrl?: string;
+  readonly sandbox: {
+    readonly timeoutSec: number;
+    readonly memory: string;
+    readonly network: boolean;
+    readonly image?: string;
+  };
+  readonly licensePolicy: Readonly<Record<LicenseListName, readonly string[]>>;
+  readonly keys: Readonly<Record<string, boolean>>;
+  /** Set when the server was started with `--offline`. */
+  readonly offline: boolean;
+  /** The file these settings are saved to. */
+  readonly file: string;
 }
 
-/** Deep-partial patch body for PATCH /api/settings. */
+/** Deep-partial patch body for PATCH /api/settings. `null` clears a value. */
 export interface SettingsPatch {
-  openrouter?: { defaultModel?: string };
-  agent?: { maxTokens?: number; maxCostUsd?: number };
+  agent?: {
+    provider?: AgentProvider | null;
+    model?: string | null;
+    maxTokens?: number;
+    maxCostUsd?: number;
+  };
+  ollamaUrl?: string | null;
+  sandbox?: { timeoutSec?: number; memory?: string; network?: boolean; image?: string | null };
   licensePolicy?: Record<LicenseListName, readonly string[]>;
-  sandbox?: { limits?: { timeout?: number; memory?: string } };
-  appearance?: { theme?: ThemeChoice };
-  network?: { offline?: boolean };
-  /** P-229 extension: tour dismissal rides the same PATCH funnel. */
-  tour?: { dismissed?: boolean };
-  /** P-234 extension: the UI locale rides the same PATCH funnel. */
-  i18n?: { locale?: string };
 }
 
 /** The exported/importable session bundle (P-230). */

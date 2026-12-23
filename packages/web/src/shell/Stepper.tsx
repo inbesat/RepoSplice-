@@ -1,88 +1,197 @@
-// P-205→P-210 — the stepper: the five-step flow as left nav states.
-//
-// The mapping comes from router.tsx's `STEPS` (the handoff note's centralized
-// table). States per step:
-//   active   — the current route's step (aria-current="step");
-//   visited  — reached before (unlocked AND clickable, via `useFlowStore`);
-//   locked   — reached-before is a sequential unlock: a step is open when it
-//              is the FIRST step or its predecessor was visited. Locked steps
-//              render an inert span (aria-disabled, no Link) — there is no
-//              navigation affordance to block.
-// `active` step navigated to directly still renders active; the AppShell's
-// location effect is what marks it visited.
+// P-210: the step navigation, drawn as the splice itself. Two strands run in parallel,
+// cross at Run and leave together. Each step also shows its current fact, so this is the
+// one place that says where the whole job stands.
 
-import { Link, useLocation } from 'react-router';
 import type { JSX } from 'react';
-import { STEPS, stepForPath } from '../router.js';
-import { useFlowStore } from '../store/flow.js';
+import { Link, useLocation } from 'react-router';
+import type { MergePhase, SourceRecord } from '@repo-stitcher/shared';
+import { STEPS, stepForPath, type StepDef } from '../router.js';
+import { useRunStore } from '../store/run.js';
+import { canProceedSelection, canProceedSources } from '../store/selectors.js';
+import { useSourcesStore } from '../store/selection.js';
+import { useT, type Keys } from '../i18n/index.js';
+import { plural } from '../components/kit.js';
+import { shortName } from '../api/repos.js';
 
-/** Which steps are reachable from the visited set (sequential unlock). */
-export function unlockedSteps(
-  steps: readonly { id: string }[],
-  visited: readonly string[],
-  // P-212: per-step feature gates (`false` = locked regardless of visited),
-  // e.g. Select opens only when BOTH source slots hold a resolved source.
-  gates: Readonly<Record<string, boolean>> = {}
-): ReadonlySet<string> {
-  const open = new Set<string>();
-  steps.forEach((step, index) => {
-    const sequential = index === 0 || visited.includes(steps[index - 1]?.id ?? '');
-    if (sequential && gates[step.id] !== false) open.add(step.id);
-  });
-  return open;
+type StepId = StepDef['id'];
+
+export interface StepState {
+  readonly open: boolean;
+  /** Its work is finished, so its strand is drawn solid. */
+  readonly reached: boolean;
+  readonly fact: string;
+  /** Why it is closed. */
+  readonly hint: string;
 }
 
-export function Stepper({
-  gates = {},
-  horizontal = false,
-}: {
-  gates?: Readonly<Record<string, boolean>>;
-  // P-227: bottom-bar form (AppShell renders this below lg).
-  horizontal?: boolean;
-}): JSX.Element {
+const RUN_FACT: Readonly<Record<MergePhase, string>> = {
+  idle: 'Not run yet',
+  running: 'Working',
+  review: 'Proposal ready',
+  revising: 'Changing the proposal',
+  publishing: 'Creating the repository',
+  published: 'Finished',
+  rejected: 'Discarded',
+  cancelled: 'Cancelled',
+  failed: 'Failed',
+};
+
+const HAS_PROPOSAL: ReadonlySet<MergePhase> = new Set([
+  'review',
+  'revising',
+  'publishing',
+  'published',
+]);
+
+/** What each step can do now. It follows the data, never which pages were visited. */
+export function stepStates(input: {
+  readonly sourcesA: readonly SourceRecord[];
+  readonly sourcesB: readonly SourceRecord[];
+  readonly selectionA: readonly string[];
+  readonly selectionB: readonly string[];
+  readonly phase: MergePhase;
+}): Readonly<Record<StepId, StepState>> {
+  const { phase } = input;
+  const sources = canProceedSources(input);
+  const files = sources && canProceedSelection(input);
+  const [a] = input.sourcesA;
+  const [b] = input.sourcesB;
+  const names = [a, b].filter(source => source !== undefined).map(shortName);
+  const proposal = HAS_PROPOSAL.has(phase);
+  return {
+    sources: {
+      open: true,
+      reached: sources,
+      fact: names.length === 0 ? 'None chosen' : names.join(' + '),
+      hint: '',
+    },
+    select: {
+      open: sources,
+      reached: files,
+      fact: files
+        ? `${input.selectionA.length} + ${plural(input.selectionB.length, 'file')}`
+        : 'None chosen',
+      hint: 'Choose both repositories first',
+    },
+    stitch: {
+      open: files || phase !== 'idle',
+      reached: proposal,
+      fact: RUN_FACT[phase],
+      hint: 'Choose files from both repositories first',
+    },
+    review: {
+      open: proposal,
+      reached: phase === 'publishing' || phase === 'published',
+      fact: phase === 'review' ? 'Your decision' : phase === 'published' ? 'Approved' : 'Not ready',
+      hint: 'Run the merge first',
+    },
+    results: {
+      open: phase === 'published',
+      reached: phase === 'published',
+      fact: phase === 'published' ? 'Created' : 'Not created',
+      hint: 'Create the repository from Review first',
+    },
+  };
+}
+
+const LABEL_KEY: Readonly<Record<StepId, Keys>> = {
+  sources: 'step.sources',
+  select: 'step.select',
+  stitch: 'step.stitch',
+  review: 'step.review',
+  results: 'step.results',
+};
+
+/** One cell of the drawing. The ends of neighbouring cells meet. */
+function Strand({ step }: { readonly step: StepId }): JSX.Element {
+  const line = (strand: 'A' | 'B', y: number, from = 0, to = 100): JSX.Element => (
+    <line data-strand={strand} x1={from} x2={to} y1={y} y2={y} />
+  );
+  return (
+    <svg viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true">
+      {step === 'sources' && (
+        <>
+          {line('A', 7, 6)}
+          {line('B', 21, 6)}
+        </>
+      )}
+      {step === 'select' && (
+        <>
+          {line('A', 7)}
+          {line('B', 21)}
+        </>
+      )}
+      {step === 'stitch' && (
+        <>
+          <path data-strand="B" d="M0 21 C18 21 22 7 38 7 S58 20 72 20 S90 16 100 16" />
+          <path data-strand="A" d="M0 7 C18 7 22 21 38 21 S58 8 72 8 S90 12 100 12" />
+        </>
+      )}
+      {(step === 'review' || step === 'results') && (
+        <>
+          {line('A', 12, 0, step === 'results' ? 94 : 100)}
+          {line('B', 16, 0, step === 'results' ? 94 : 100)}
+        </>
+      )}
+    </svg>
+  );
+}
+
+export function Stepper({ compact = false }: { readonly compact?: boolean }): JSX.Element {
   const { pathname } = useLocation();
-  const visited = useFlowStore(state => state.visited);
+  const { t } = useT();
+  const sourcesA = useSourcesStore(state => state.sourcesA);
+  const sourcesB = useSourcesStore(state => state.sourcesB);
+  const selectionA = useSourcesStore(state => state.selectionA);
+  const selectionB = useSourcesStore(state => state.selectionB);
+  const phase = useRunStore(state => state.run.phase);
+  const states = stepStates({ sourcesA, sourcesB, selectionA, selectionB, phase });
   const activeId = stepForPath(pathname)?.id;
-  const open = unlockedSteps(STEPS, visited, gates);
 
   return (
-    <nav aria-label="stitch steps">
-      <ol className={horizontal ? 'flex gap-1 p-1' : 'space-y-1'}>
-        {STEPS.map((step, index) => {
-          const isActive = step.id === activeId;
-          const gated = gates[step.id] === false;
-          const isUnlocked = open.has(step.id);
-          const stateClass = isActive
-            ? 'text-primary font-semibold'
-            : isUnlocked
-              ? 'text-text'
-              : 'text-muted opacity-60';
-          const inner = (
+    <nav
+      aria-label="Merge steps"
+      className={compact ? 'strand strand-bottom' : 'strand'}
+      {...(compact ? { 'data-testid': 'bottom-stepper' } : {})}
+    >
+      <ol>
+        {STEPS.map(step => {
+          const state = states[step.id];
+          const content = (
             <>
-              <span aria-hidden="true">{index + 1}. </span>
-              {step.label}
+              <Strand step={step.id} />
+              <span className="strand-label">{t(LABEL_KEY[step.id])}</span>
+              {!compact && (
+                <span
+                  className="strand-fact"
+                  title={state.fact}
+                  {...(step.id === 'stitch' ? { 'data-testid': 'run-status' } : {})}
+                >
+                  {state.fact}
+                </span>
+              )}
             </>
           );
-          // The lock hint names the actual reason: a failed gate beats the
-          // generic sequential message.
-          const title = gated ? 'Add both repo A and B first' : 'Finish the previous step first';
           return (
             <li key={step.id}>
-              {isUnlocked ? (
+              {state.open ? (
                 <Link
                   to={step.path}
-                  className={`flex min-h-11 items-center px-2 py-1 ${stateClass}`}
-                  aria-current={isActive ? 'step' : undefined}
+                  className="strand-step"
+                  data-reached={state.reached}
+                  aria-current={step.id === activeId ? 'step' : undefined}
                 >
-                  {inner}
+                  {content}
                 </Link>
               ) : (
                 <span
-                  className={`flex min-h-11 items-center px-2 py-1 ${stateClass}`}
+                  className="strand-step"
+                  data-reached="false"
                   aria-disabled="true"
-                  title={title}
+                  title={state.hint}
                 >
-                  {inner}
+                  {content}
+                  <span className="sr-only">. {state.hint}.</span>
                 </span>
               )}
             </li>

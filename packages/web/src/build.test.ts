@@ -1,23 +1,23 @@
 import { describe, it, expect } from 'vitest';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { build } from 'vite';
 
 describe('vite build (P-048)', () => {
   it('builds', async () => {
-    // Drive the real packages/web/vite.config.ts (root resolution) through
-    // vite's Node API: proves the React plugin, entry, and outDir end to
-    // end. dist/ is gitignored; removed afterwards to keep the tree clean.
+    // Uses the real vite.config.ts, but writes elsewhere: `stitch serve` hosts dist/.
     const root = resolve(import.meta.dirname, '..');
-    await build({ root, logLevel: 'warn' });
+    const outDir = mkdtempSync(join(tmpdir(), 'reposplice-build-'));
     try {
-      const htmlPath = resolve(root, 'dist', 'index.html');
+      await build({ root, logLevel: 'warn', build: { outDir, emptyOutDir: true } });
+      const htmlPath = join(outDir, 'index.html');
       expect(existsSync(htmlPath)).toBe(true);
       const html = readFileSync(htmlPath, 'utf8');
       expect(html).toContain('<div id="root">');
       expect(html).toContain('/assets/');
     } finally {
-      rmSync(resolve(root, 'dist'), { recursive: true, force: true });
+      rmSync(outDir, { recursive: true, force: true });
     }
   }, 120000);
 });

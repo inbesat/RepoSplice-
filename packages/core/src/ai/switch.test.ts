@@ -19,6 +19,7 @@ import {
 import { runToolLoop } from './loop.js';
 import { MockProvider } from './mock.js';
 import { MODELS } from './models.js';
+import { CostTracker } from './cost.js';
 import type { ChatMessage, LoopConfig, ToolDefinition } from './types.js';
 
 /** `node:sqlite`-backed `DbLike` (vitest runs on Node, so `bun:sqlite` is out). */
@@ -239,6 +240,41 @@ describe('P-146 switch: recovers turn on failover', () => {
       expect(result.value.finishReason).toBe('stop');
     }
     expect(manager.active).toBe(working);
+  });
+
+  it('prices a failover call using the model that actually served it', async () => {
+    const cheap = MODELS.find(model => model.id === 'openai/gpt-4o-mini');
+    expect(cheap).toBeDefined();
+    if (!cheap) return;
+    const tracker = new CostTracker(cheap);
+    const failing = new MockProvider({
+      name: 'cheap',
+      model: 'openai/gpt-4o-mini',
+      failWith: { kind: 'rate_limit', message: 'retry', providerName: 'cheap', retryable: true },
+    });
+    const fallback = new MockProvider({
+      name: 'expensive',
+      model: 'openai/gpt-4o',
+      script: [
+        {
+          kind: 'finish',
+          finishReason: 'stop',
+          usage: { input: 1000000, output: 0, total: 1000000 },
+        },
+      ],
+    });
+    const result = await runToolLoop(
+      failing,
+      [noopTool],
+      MESSAGES,
+      loopConfig({
+        providerManager: new ProviderManager(failing, [fallback]),
+        cost: tracker,
+      })
+    );
+    expect(result.isOk()).toBe(true);
+    expect(tracker.totalCost).toBe(5);
+    expect(tracker.calls).toBe(1);
   });
 
   it('does not fail over for a non-retryable error', async () => {

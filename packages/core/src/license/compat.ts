@@ -6,12 +6,28 @@
 
 import { LICENSE_CATEGORIES } from './categories.js';
 import { chooseDualLicense } from './dual.js';
+import { parseExpr, type LicenseExpr } from './expr.js';
 import type { CompatibilityResult, LicenseCategory, LicensePolicy } from './types.js';
 
 export { LICENSE_CATEGORIES } from './categories.js';
 
 function categoryFor(licenseId: string): LicenseCategory {
-  return LICENSE_CATEGORIES[licenseId] ?? 'unknown';
+  return Object.hasOwn(LICENSE_CATEGORIES, licenseId) ? LICENSE_CATEGORIES[licenseId]! : 'unknown';
+}
+
+function requiredCategories(node: LicenseExpr): { id: string; cat: LicenseCategory }[] {
+  if (node.kind === 'compound') {
+    // A failed/bounded choice must not become a permissive AND of every OR leaf.
+    if (node.op === 'or') return [{ id: 'unresolved OR expression', cat: 'unknown' }];
+    return [...requiredCategories(node.left), ...requiredCategories(node.right)];
+  }
+  const cat = categoryFor(node.license);
+  return [
+    {
+      id: `${node.license}${node.exception ? ` WITH ${node.exception}` : ''}`,
+      cat: node.exception && cat === 'strong-copyleft' ? 'weak-copyleft' : cat,
+    },
+  ];
 }
 
 const COPYLEFT_CATEGORIES = ['weak-copyleft', 'strong-copyleft', 'network-copyleft'] as const;
@@ -71,29 +87,17 @@ function checkCategory(
 }
 
 export function checkCompatibility(licenses: string[], policy: LicensePolicy): CompatibilityResult {
-  // P-122: if any input contains OR, resolve via dual first
-  const hasOr = licenses.some(l => /\sOR\s/i.test(l));
-  if (hasOr) {
-    const expanded: string[] = [];
-    for (const lic of licenses) {
-      if (/\sOR\s/i.test(lic)) {
-        const dual = chooseDualLicense(lic, policy, policy.targetLicense);
-        expanded.push(dual.recommended);
-      } else {
-        expanded.push(lic);
-      }
-    }
-    // Re-run with expanded (now OR-free) list - expanded may still be OR-free leaf
-    // Use recursion but expanded is guaranteed OR-free for the recommended branch (leaf)
-    // If still contains OR (unlikely), the recursive call will handle it.
-    return checkCompatibility(expanded, policy);
-  }
-
   const reasons: string[] = [];
   const failingCategories: LicenseCategory[] = [];
   const failingSet = new Set<LicenseCategory>();
 
-  const categories = licenses.map(id => ({ id, cat: categoryFor(id) }));
+  const categories = licenses.flatMap(id => {
+    const selected = /\sOR\s/i.test(id)
+      ? chooseDualLicense(id, policy, policy.targetLicense).recommended
+      : id;
+    const parsed = parseExpr(selected);
+    return parsed.isOk() ? requiredCategories(parsed.value) : [{ id, cat: 'unknown' as const }];
+  });
 
   // Single-category checks
   for (const { id, cat } of categories) {

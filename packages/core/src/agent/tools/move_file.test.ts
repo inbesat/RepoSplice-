@@ -5,6 +5,10 @@
 // rollback is observable. The fixture contains a real importer of the file
 // being moved, plus decoys that must NOT be rewritten.
 
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ok, err, type Result } from 'neverthrow';
 import {
@@ -27,6 +31,7 @@ import {
 } from './index.js';
 import type { StagingFacade, ToolContext } from '../../ai/types.js';
 import { stitchErrorMessage, type StitchError } from '../../result/index.js';
+import { createGitFacade } from '../gitFacade.js';
 
 /** The file under test, at its original location. */
 const UTIL_TS = 'export const fmt = (s: string) => s.trim();\n';
@@ -255,6 +260,172 @@ describe('P-153 move_file', () => {
     }
     expect(files['src/util.ts']).toBe(UTIL_TS);
   });
+
+  it('rebases the moved file imports and reexports without changing package or config refs', async () => {
+    const source = [
+      "import { fmt } from './util';",
+      "import type { Options } from './types';",
+      "export { value } from './module.js';",
+      "export * from './nested';",
+      "export type { Options } from './types';",
+      "import config from '../config.json';",
+      "import 'external-package';",
+      "const lazy = () => import('./module.js');",
+      "const cjs = require('./util');",
+      "const text = './util';",
+      '// keep ./util in prose',
+      '',
+    ].join('\n');
+    const { ctx, files } = makeCtx({
+      staged: {
+        'src/widget.ts': source,
+        'src/util.ts': UTIL_TS,
+        'src/types.ts': 'export interface Options {}\n',
+        'src/module.ts': 'export const value = 1;\n',
+        'src/nested/index.ts': 'export const nested = 1;\n',
+        'config.json': '{}\n',
+        'app.ts': "import './src/widget';\n",
+      },
+    });
+    const plan = (
+      await planMove('C/src/widget.ts', 'C/lib/widget.ts', undefined, ctx)
+    )._unsafeUnwrap();
+    expect(plan.importRewrites).toContainEqual({
+      file: 'src/widget.ts',
+      oldRef: './util',
+      newRef: '../src/util',
+    });
+    expect((await executeMove(plan, ctx)).isOk()).toBe(true);
+    expect(files['src/widget.ts']).toBeUndefined();
+    expect(files['lib/widget.ts']).toBe(
+      source
+        .replace("from './util'", "from '../src/util'")
+        .replaceAll("from './types'", "from '../src/types'")
+        .replace("from './module.js'", "from '../src/module.js'")
+        .replace("from './nested'", "from '../src/nested'")
+        .replace("import('./module.js')", "import('../src/module.js')")
+        .replace("require('./util')", "require('../src/util')")
+    );
+    expect(files['app.ts']).toBe("import './lib/widget';\n");
+    expect(files['config.json']).toBe('{}\n');
+  });
+
+  it('restores moved file bytes after a partial write fails at its new path', async () => {
+    const source = "export { fmt } from './util';\n";
+    const staged = { 'src/widget.ts': source, 'src/util.ts': UTIL_TS };
+    const { ctx, files, moves } = makeCtx({ staged });
+    const write = ctx.git.writeFile!;
+    let failed = false;
+    ctx.git.writeFile = async (cwd, repo, path, content) => {
+      if (path === 'lib/widget.ts' && !failed) {
+        failed = true;
+        files[path] = 'partial write';
+        return err({ code: 'INTERNAL', message: 'simulated partial write failure' });
+      }
+      return write(cwd, repo, path, content);
+    };
+    const plan = (
+      await planMove('C/src/widget.ts', 'C/lib/widget.ts', undefined, ctx)
+    )._unsafeUnwrap();
+
+    expect((await executeMove(plan, ctx)).isErr()).toBe(true);
+    expect(failed).toBe(true);
+    expect(files).toEqual(staged);
+    expect(moves).toEqual([
+      ['src/widget.ts', 'lib/widget.ts'],
+      ['lib/widget.ts', 'src/widget.ts'],
+    ]);
+  });
+
+  it('restores the already rewritten moved file when a later importer write fails', async () => {
+    const staged = {
+      'a/widget.ts': "export { fmt } from './util';\n",
+      'a/util.ts': UTIL_TS,
+      'z/app.ts': "import '../a/widget';\n",
+    };
+    const { ctx, files, writes } = makeCtx({ staged, failWriteFor: 'z/app.ts' });
+    const plan = (
+      await planMove('C/a/widget.ts', 'C/lib/widget.ts', undefined, ctx)
+    )._unsafeUnwrap();
+
+    expect((await executeMove(plan, ctx)).isErr()).toBe(true);
+    expect(writes[0]).toBe('lib/widget.ts');
+    expect(files).toEqual(staged);
+  });
+
+  it('rebases each original specifier once when replacement paths overlap', async () => {
+    const { ctx, files } = makeCtx({
+      staged: {
+        'src/widget.ts': "export * from './util';\nexport * from '../util';\n",
+        'src/util.ts': UTIL_TS,
+        'util.ts': 'export const root = 1;\n',
+      },
+    });
+    const plan = (
+      await planMove('C/src/widget.ts', 'C/src/deep/widget.ts', undefined, ctx)
+    )._unsafeUnwrap();
+
+    expect((await executeMove(plan, ctx)).isOk()).toBe(true);
+    expect(files['src/deep/widget.ts']).toBe(
+      "export * from '../util';\nexport * from '../../util';\n"
+    );
+  });
+
+  it.each([false, true])(
+    'repairs or rolls back actual stage files (write failure: %s)',
+    async fail => {
+      const root = await mkdtemp(join(tmpdir(), 'opencode', 'move-file-'));
+      const staged = {
+        'src/widget.ts': "export { fmt } from './util';\n",
+        'src/util.ts': UTIL_TS,
+        'app.ts': "import './src/widget';\n",
+      };
+      try {
+        for (const [path, content] of Object.entries(staged)) {
+          await mkdir(dirname(join(root, path)), { recursive: true });
+          await writeFile(join(root, path), content);
+        }
+        execFileSync('git', ['init', '-q', root]);
+        execFileSync('git', ['-C', root, 'add', '.']);
+        const { ctx } = makeCtx();
+        ctx.git = createGitFacade({ repoA: root, repoB: root, repoC: root });
+        if (fail) {
+          const write = ctx.git.writeFile!.bind(ctx.git);
+          let failed = false;
+          ctx.git.writeFile = async (cwd, repo, path, content) => {
+            if (path === 'lib/widget.ts' && !failed) {
+              failed = true;
+              await writeFile(join(root, path), 'partial write');
+              return err({ code: 'INTERNAL', message: 'simulated partial write failure' });
+            }
+            return write(cwd, repo, path, content);
+          };
+        }
+        const plan = (
+          await planMove('C/src/widget.ts', 'C/lib/widget.ts', Object.keys(staged), ctx)
+        )._unsafeUnwrap();
+        expect((await executeMove(plan, ctx)).isErr()).toBe(fail);
+        if (fail) {
+          for (const [path, content] of Object.entries(staged)) {
+            expect(await readFile(join(root, path), 'utf8')).toBe(content);
+          }
+          await expect(readFile(join(root, 'lib/widget.ts'))).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        } else {
+          expect(await readFile(join(root, 'lib/widget.ts'), 'utf8')).toBe(
+            "export { fmt } from '../src/util';\n"
+          );
+          expect(await readFile(join(root, 'app.ts'), 'utf8')).toBe("import './lib/widget';\n");
+          await expect(readFile(join(root, 'src/widget.ts'))).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('rolls back on failure', async () => {
     // Two importers; the write for the SECOND one fails, so the first has

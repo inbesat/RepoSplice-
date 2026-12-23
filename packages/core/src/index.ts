@@ -688,6 +688,12 @@ export {
 export type { RetryOpts, RetryInfo as RetryAttemptInfo } from './ai/retry.js';
 export { zodToJsonSchema, parseToolArgs, toolSchemaToProvider } from './ai/toolAdapter.js';
 export { runToolLoop } from './ai/loop.js';
+export { FEATURE_ROOTS, runFeatureAgent, selectFeatureProvider } from './agent/feature.js';
+export type {
+  FeatureAgentOptions,
+  FeatureAgentResult,
+  FeatureProviderId,
+} from './agent/feature.js';
 export type {
   ToolDefinition,
   ToolContext,
@@ -1672,6 +1678,12 @@ export type {
   SampleMeasurement,
 } from './confidence/recalibration.js';
 export { runPipeline } from './pipeline/runPipeline.js';
+export type { PipelineEvent, StageHandler } from './pipeline/stateMachine.js';
+export { PIPELINE_STAGES } from './pipeline/states.js';
+export type { PipelineStage, StageRecord } from './pipeline/states.js';
+export { JobQueue } from './jobs/queue.js';
+export type { JobRecord } from './jobs/types.js';
+export { checkpoint, sweepStale } from './jobs/resume.js';
 
 // P-252's CLI↔Web API contract: one zod source for every `/api/*` endpoint,
 // plus the OpenAPI document generated from it (ADR-176).
@@ -1693,6 +1705,9 @@ export {
   mergeApproveRequestSchema,
   mergeRejectRequestSchema,
   mergeRunRequestSchema,
+  mergeReviseRequestSchema,
+  mergeStateSchema,
+  proposedDiffSchema,
   mergeSummarySchema,
   pathMatches,
   pathParams,

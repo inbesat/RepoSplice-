@@ -3,10 +3,8 @@
 The CI is bun-only, so the python ids drive the real tool handlers and the
 real MCP server through the bun harness
 (packages/mcp/src/tools/__fixtures__/merge-harness.ts) and assert on the report
-it prints. The job provider is injected: the core barrel exports `runPipeline`
-but no job API (the job queue P-239 and the merge stage handlers stay inside
-core), so the harness supplies an in-memory provider exactly the way
-`packages/cli/src/commands/merge.ts` supplies its pipeline.
+it prints. The job provider is injected so the ids need no git or Docker; the
+real one is `packages/cli/src/commands/merge-jobs.ts`.
 """
 
 from __future__ import annotations
@@ -101,7 +99,7 @@ def test_progress_notifications() -> None:
 
 def test_cancel() -> None:
     """stitch_cancel_job cancels the job, refuses an unknown one, and the
-    default provider refuses honestly because the core barrel has no job API."""
+    default provider refuses with the reason when the merge runner cannot load."""
     report = run_harness()
     cancel = report["cancel"]
     assert cancel["ok"] is True, cancel
@@ -115,7 +113,7 @@ def test_cancel() -> None:
     refusal = report["refusal"]
     assert refusal["ok"] is False, refusal
     assert refusal["code"] == "CONFIG_ERROR", refusal
-    assert refusal["field"] == "mcp.core", refusal
+    assert refusal["field"] == "mcp.merge", refusal
 
 
 def main() -> int:

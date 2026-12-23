@@ -37,6 +37,10 @@ export default defineConfig({
   resolve: {
     alias: {
       '@repo-stitcher/core': resolve(import.meta.dirname, 'packages/core/src'),
+      '@repo-stitcher/cli/merge-jobs': resolve(
+        import.meta.dirname,
+        'packages/cli/src/commands/merge-jobs.ts'
+      ),
       '@repo-stitcher/cli': resolve(import.meta.dirname, 'packages/cli/src'),
       '@repo-stitcher/web': resolve(import.meta.dirname, 'packages/web/src'),
     },

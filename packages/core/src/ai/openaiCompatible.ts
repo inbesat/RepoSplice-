@@ -378,9 +378,9 @@ function adaptSdkClient(client: OpenAI): ChatCompletionsPort {
   };
 }
 
-function failingPort(): ChatCompletionsPort {
+function failingPort(reason: string): ChatCompletionsPort {
   return {
-    create: () => Promise.reject(new Error('openai client init failed')),
+    create: () => Promise.reject(new Error(reason)),
   };
 }
 
@@ -414,7 +414,9 @@ export class OpenAICompatibleProvider implements ChatProvider {
       this.port = adaptSdkClient(built.value.client);
       return;
     }
-    this.port = failingPort();
+    this.port = failingPort(
+      'message' in built.error ? String(built.error.message) : 'openai client init failed'
+    );
   }
 
   async *chat(

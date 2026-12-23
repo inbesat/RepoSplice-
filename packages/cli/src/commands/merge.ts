@@ -54,6 +54,8 @@ export interface MergeOptions extends GlobalOptions {
   maxSize?: number | string;
   /** `--concurrency <n>`: AI/dependency async-concurrency (P-204). */
   concurrency?: number | string;
+  /** `--prompt <text>`: the feature to build from the two sources. */
+  prompt?: string;
 }
 
 /** The pipeline options this command builds (P-243's shape, narrowed). */
@@ -70,6 +72,8 @@ export interface MergePipelineOptions {
   jobs?: number;
   /** The parsed perf knobs; absent when no perf flag was given (P-204). */
   perf?: PerfConfig;
+  /** A feature request for the AI agent. Absent combines the files as they are. */
+  prompt?: string;
 }
 
 /** One stage's record, as much of it as the summary needs. */
@@ -159,6 +163,8 @@ export function mergeSummary(
   if (outcome.dryRun) {
     lines.push('Dry run — no child repo written.');
     lines.push(`Would write to: ${outcome.outDir}`);
+  } else if (metaOf(result, 'finalize')['reused'] === true) {
+    lines.push(`Verified child repo at: ${outcome.outDir}`);
   } else {
     lines.push(`Child repo written to: ${outcome.outDir}`);
   }
@@ -251,6 +257,7 @@ export async function merge(
     yes: opts.yes === true,
     ...(opts.jobs !== undefined ? { jobs: Number(opts.jobs) } : {}),
     ...(perf !== undefined ? { perf } : {}),
+    ...(opts.prompt?.trim() ? { prompt: opts.prompt.trim() } : {}),
   };
 
   const ran = await deps.runPipeline(pipelineOptions);

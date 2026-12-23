@@ -26,7 +26,12 @@ import { err, ok, type Result } from 'neverthrow';
 import { type StitchError } from '../result/index.js';
 import { type JobQueue } from './queue.js';
 import { resumePoint } from '../pipeline/stateMachine.js';
-import { type PipelineStage, type StageRecord } from '../pipeline/states.js';
+import {
+  PIPELINE_STAGES,
+  STAGE_STATUSES,
+  type PipelineStage,
+  type StageRecord,
+} from '../pipeline/states.js';
 
 /** Why a resume happened. */
 export type ResumeReason = 'crash' | 'manual' | 'hil';
@@ -83,6 +88,7 @@ export interface ResumeOptions {
 /** What a resume produced. */
 export interface ResumeOutcome {
   jobId: string;
+  leaseToken: string;
   mode: 'resume' | 'restart';
   /** Where the machine should (re-)enter. */
   fromStage: PipelineStage;
@@ -104,23 +110,28 @@ function detailOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** Read a persisted checkpoint, tolerating anything a tolerant parse can. */
+/** Read a complete snapshot, refusing records that could omit required stages. */
 function parseCheckpoint(value: unknown): CheckpointPayload | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const record = value as { records?: unknown; configHash?: unknown };
-  if (!Array.isArray(record.records)) return undefined;
+  if (!Array.isArray(record.records) || record.records.length !== PIPELINE_STAGES.length)
+    return undefined;
   const records: StageRecord[] = [];
-  for (const entry of record.records) {
-    if (typeof entry !== 'object' || entry === null) continue;
-    const stage = (entry as { stage?: unknown }).stage;
-    const status = (entry as { status?: unknown }).status;
-    if (typeof stage !== 'string' || typeof status !== 'string') continue;
+  for (const [index, entry] of record.records.entries()) {
+    if (typeof entry !== 'object' || entry === null) return undefined;
+    const stage = PIPELINE_STAGES[index];
+    if (stage === undefined || (entry as { stage?: unknown }).stage !== stage) return undefined;
+    const status = STAGE_STATUSES.find(value => value === (entry as { status?: unknown }).status);
+    if (status === undefined) return undefined;
     const attempts = (entry as { attempts?: unknown }).attempts;
     const meta = (entry as { meta?: unknown }).meta;
     records.push({
-      stage: stage as PipelineStage,
-      status: status as StageRecord['status'],
-      attempts: typeof attempts === 'number' ? attempts : 0,
+      stage,
+      status,
+      attempts:
+        typeof attempts === 'number' && Number.isSafeInteger(attempts) && attempts >= 0
+          ? attempts
+          : 0,
       meta: typeof meta === 'object' && meta !== null ? (meta as Record<string, unknown>) : {},
     });
   }
@@ -139,7 +150,8 @@ function parseCheckpoint(value: unknown): CheckpointPayload | undefined {
 export async function checkpoint(
   queue: JobQueue,
   jobId: string,
-  payload: CheckpointPayload
+  payload: CheckpointPayload,
+  leaseToken?: string
 ): Promise<Result<void, StitchError>> {
   const stored: Record<string, unknown> = {
     records: payload.records.map(record => ({
@@ -150,7 +162,7 @@ export async function checkpoint(
     })),
     ...(payload.configHash !== undefined ? { configHash: payload.configHash } : {}),
   };
-  return queue.setStageStatus(jobId, stored);
+  return queue.setStageStatus(jobId, stored, leaseToken);
 }
 
 /**
@@ -224,7 +236,8 @@ export async function resume(
   // queue's guarded claim is what enforces that.
   const claimed = await queue.resume(jobId, opts.owner);
   if (claimed.isErr()) return err(claimed.error);
-  if (claimed.value === undefined) {
+  const leaseToken = claimed.value?.leaseToken;
+  if (leaseToken === undefined) {
     return err({
       code: 'ILLEGAL_TRANSITION',
       from: context.status,
@@ -250,11 +263,12 @@ export async function resume(
   if (mismatch) {
     // The checkpoint describes work under a different configuration, so it is
     // cleared (it must not be replayed) and the run begins at `config`.
-    const cleared = await queue.setStageStatus(jobId, null);
+    const cleared = await queue.setStageStatus(jobId, null, leaseToken);
     if (cleared.isErr()) return err(cleared.error);
     emit('restart', 'config');
     return ok({
       jobId,
+      leaseToken,
       mode: 'restart',
       fromStage: 'config',
       records: [],
@@ -262,13 +276,19 @@ export async function resume(
     });
   }
 
-  const fromStage = resumePoint(context.payload.records) ?? 'finalize';
+  // A process interruption can leave a checkpoint in running. A new lease
+  // retries that stage through pending, preserving all settled stage records.
+  const records = context.payload.records.map(record =>
+    record.status === 'running' ? { ...record, status: 'pending' as const } : record
+  );
+  const fromStage = resumePoint(records) ?? 'finalize';
   emit('resume', fromStage);
   return ok({
     jobId,
+    leaseToken,
     mode: 'resume',
     fromStage,
-    records: [...context.payload.records],
+    records,
     reason,
   });
 }
@@ -287,20 +307,23 @@ export async function sweepStale(
   if (opts.noResume === true) return ok([]);
   const now = (opts.now ?? (() => new Date().toISOString()))();
 
-  const running = await queue.list({ status: 'running' });
-  if (running.isErr()) return err(running.error);
-
   const swept: ResumeRecord[] = [];
-  for (const job of running.value) {
-    const expiry = job.leaseExpiresAt;
-    if (expiry === undefined || expiry >= now) continue;
-    const paused = await queue.pause(job.id, { reason: 'lease expired', sweptAt: now });
-    if (paused.isErr()) return err(paused.error);
-    const record: ResumeRecord = { jobId: job.id, fromStage: 'config', reason: 'crash', at: now };
-    opts.onAudit?.(record);
-    swept.push(record);
+  for (;;) {
+    const expired = await queue.expiredRunning(now);
+    if (expired.isErr()) return err(expired.error);
+    if (expired.value.length === 0) return ok(swept);
+    for (const job of expired.value) {
+      const paused = await queue.pauseExpired(job.id, now);
+      if (paused.isErr()) return err(paused.error);
+      if (paused.value === undefined) continue;
+      const context = await resumableCtx(queue, job.id);
+      if (context.isErr()) return err(context.error);
+      const fromStage = resumePoint(context.value?.payload.records ?? []) ?? 'config';
+      const record: ResumeRecord = { jobId: job.id, fromStage, reason: 'crash', at: now };
+      opts.onAudit?.(record);
+      swept.push(record);
+    }
   }
-  return ok(swept);
 }
 
 /** A one-line description of a resume, for a log line or an audit row. */
