@@ -185,7 +185,7 @@ async function main(): Promise<void> {
   const noSource = handlerOutcome((await mergeHandler({ repo_b: REPO_B })) as AnyResult);
 
   // 6. the DEFAULT provider, which has no core job API to talk to.
-  const unavailable = await loadMergePorts();
+  const unavailable = await loadMergePorts(() => Promise.reject(new Error('not installed')));
   const refusal = handlerOutcome(
     (await unavailable.createJob({
       repoA: REPO_A,

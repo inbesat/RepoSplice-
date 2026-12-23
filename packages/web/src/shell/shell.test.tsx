@@ -1,133 +1,140 @@
-// P-210 — shell layout tests.
-//
-// The four required scenarios from the phase spec:
-//
-//   it('renders shell')    it('stepper active states')
-//   it('locked blocks nav')  it('routes placeholders')
-//
-// MemoryRouter Drives Every Case (deterministic location); the zustand flow
-// store is module state, so each test resets it.
+// P-210: the frame, the step navigation and the routes.
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { cleanup, render, screen, fireEvent, within } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
-import { AppShellRoutes, STEPS } from '../router.js';
-import { Stepper } from './Stepper.js';
-import { useFlowStore } from '../store/flow.js';
+import type { MergePhase } from '@repo-stitcher/shared';
+import { AppShellRoutes } from '../router.js';
+import { Stepper, stepStates } from './Stepper.js';
 import { useSourcesStore } from '../store/selection.js';
+import { IDLE_RUN, useRunStore } from '../store/run.js';
+import { serve } from '../test/server.js';
+import { chooseBoth, DAYKIT, LEDGER } from '../test/fixtures.js';
 
-function shell(initial: string): ReturnType<typeof render> {
-  return render(
-    <MemoryRouter initialEntries={[initial]}>
+const open = (path: string): void => {
+  render(
+    <MemoryRouter initialEntries={[path]}>
       <AppShellRoutes />
     </MemoryRouter>
   );
-}
+};
 
-/** Render ONLY the stepper (no AppShell, no data gates, no Sources effect). */
-function stepperOnly(initial: string): ReturnType<typeof render> {
-  return render(
-    <MemoryRouter initialEntries={[initial]}>
-      <Stepper />
-    </MemoryRouter>
-  );
-}
+const steps = (): HTMLElement => screen.getByRole('navigation', { name: 'Merge steps' });
 
-describe('P-210 shell layout', () => {
-  beforeEach(() => {
-    useFlowStore.getState().reset();
-    useSourcesStore.getState().reset();
-  });
-  afterEach(cleanup);
+beforeEach(() => {
+  useSourcesStore.getState().reset();
+  useRunStore.getState().reset();
+  serve({ '/api/merge/current': IDLE_RUN, '/api/repos/sources': { sources: [] } });
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
-  it('renders shell', () => {
-    shell('/sources');
-    // Chrome: header brand + tagline, stepper nav, sidebar, run badge, dark
-    // toggle, settings link — and the routed main region.
-    expect(screen.getByRole('heading', { level: 1, name: 'stitch' })).toBeTruthy();
-    expect(screen.getByText('AI-augmented multi-repo composition')).toBeTruthy();
-    expect(screen.getByRole('navigation', { name: 'stitch steps' })).toBeTruthy();
-    expect(screen.getByLabelText('sources and selection')).toBeTruthy();
-    expect(screen.getByTestId('run-status').textContent).toBe('idle');
-    expect(screen.getByTestId('dark-toggle')).toBeTruthy();
-    expect(screen.getByTestId('settings-link')).toBeTruthy();
-  });
+describe('stepStates', () => {
+  const at = (phase: MergePhase, files = true): string[] => {
+    const states = stepStates({
+      sourcesA: files ? [LEDGER] : [],
+      sourcesB: files ? [DAYKIT] : [],
+      selectionA: files ? ['a.js'] : [],
+      selectionB: files ? ['b.js', 'c.js'] : [],
+      phase,
+    });
+    return Object.entries(states)
+      .filter(([, state]) => state.open)
+      .map(([id]) => id);
+  };
 
-  it('stepper active states', () => {
-    // P-212: inside the full shell, Select is ALSO data-gated — this test
-    // exercises the SEQUENTIAL unlock in isolation (stepper + flow store only;
-    // the AppShell gate is pinned separately in 'locked blocks nav').
-    useFlowStore.getState().complete('sources');
-    stepperOnly('/sources');
-    // The current route's step carries aria-current="step"…
-    const sources = screen.getByRole('link', { name: /Sources/ });
-    expect(sources.getAttribute('aria-current')).toBe('step');
-    // …later steps are locked UNTIL a predecessor is visited…
-    expect(screen.getByRole('link', { name: /Select/ }).getAttribute('aria-current')).toBeNull();
-    // …and navigating flips both: visit Select via its link.
-    fireEvent.click(screen.getByRole('link', { name: /Select/ }));
-    const select = screen.getByRole('link', { name: /Select/ });
-    expect(select.getAttribute('aria-current')).toBe('step');
-    // Visited steps stay unlocked (completed steps clickable).
-    expect(screen.getByRole('link', { name: /Sources/ })).toBeTruthy();
+  it('opens each step when its data exists', () => {
+    expect(at('idle', false)).toEqual(['sources']);
+    expect(at('idle')).toEqual(['sources', 'select', 'stitch']);
+    expect(at('review')).toEqual(['sources', 'select', 'stitch', 'review']);
+    expect(at('published')).toEqual(['sources', 'select', 'stitch', 'review', 'results']);
   });
 
-  it('locked blocks nav', async () => {
-    shell('/sources');
-    // With only Sources visited, Review is NOT a link — an inert
-    // aria-disabled span with no navigation affordance.
-    expect(screen.queryByRole('link', { name: /Review/ })).toBeNull();
-    const locked = screen.getByText('Review').closest('span');
-    expect(locked?.getAttribute('aria-disabled')).toBe('true');
-    // P-212: Select is gated on BOTH source slots (the store is empty here),
-    // so it is locked EVEN THOUGH its sequential predecessor was visited —
-    // and the lock hint names that reason.
-    expect(screen.queryByRole('link', { name: /Select/ })).toBeNull();
-    const gated = screen.getByText('Select').closest('span');
-    expect(gated?.getAttribute('aria-disabled')).toBe('true');
-    expect(gated?.getAttribute('title')).toBe('Add both repo A and B first');
-    // Clicking it changes nothing: the A picker is still shown.
-    fireEvent.click(locked ?? document.body);
-    // P-237: the route chunk is lazy — await the picker region.
-    expect(await screen.findByLabelText('repo A picker')).toBeTruthy();
-    expect(useFlowStore.getState().visited).toEqual(['sources']);
+  it('keeps Run open for a run this tab did not start', () => {
+    expect(at('running', false)).toEqual(['sources', 'stitch']);
   });
 
-  it('routes placeholders', async () => {
-    // Deep links render every placeholder directly (route access stays open;
-    // the stepper's lock is the UI gate).
-    // P-213: /select renders the file-tree empty state — the marker is a
-    // substring of the placeholder paragraph shown with no repo A source.
-    // P-216: /stitch now renders the gated Run Merge page — the marker is a
-    // substring of its paragraph (supersedes the P-217/P-218 placeholder pin;
-    // on record in ADR-101).
-    const expected = [
-      ['/select', 'file tree loads here'],
-      ['/stitch', 'Run the merge'],
-      // P-218: /review renders the gate; the empty state shows when sources are missing.
-      ['/review', 'review the proposed merge'],
-      ['/results', 'coming in phase P-221'],
-    ] as const;
-    for (const [path, marker] of expected) {
-      shell(path);
-      // The marker is a substring of the placeholder paragraph — match loosely.
-      // P-237: the route chunk is lazy, so the marker arrives asynchronously.
-      // The 5s timeout rides out suite-load lag (the chunk import is I/O).
-      expect(await screen.findByText(marker, { exact: false }, { timeout: 15000 })).toBeTruthy();
+  it('closes Review again when the proposal is gone', () => {
+    for (const phase of ['rejected', 'cancelled', 'failed'] as const) {
+      expect(at(phase)).not.toContain('review');
     }
-    // P-212: /sources now renders BOTH pickers, each with the empty-state
-    // paragraph — assert the marker per picker instead of globally.
-    shell('/sources');
-    for (const slot of ['A', 'B'] as const) {
-      const region = within(
-        await screen.findByLabelText(`repo ${slot} picker`, undefined, { timeout: 15000 })
-      );
-      expect(
-        region.getByText('add one below', {
-          exact: false,
-        })
-      ).toBeTruthy();
+  });
+});
+
+describe('shell', () => {
+  it('shows the frame and the first page', async () => {
+    open('/');
+    expect(screen.getByRole('link', { name: 'RepoSplice' })).toBeTruthy();
+    expect(steps()).toBeTruthy();
+    expect(screen.getByTestId('settings-link').getAttribute('href')).toBe('/settings');
+    expect(await screen.findByRole('heading', { level: 1 })).toBeTruthy();
+  });
+
+  it('says why a step is closed, and gives it no link', () => {
+    render(
+      <MemoryRouter initialEntries={['/sources']}>
+        <Stepper />
+      </MemoryRouter>
+    );
+    expect(within(steps()).getAllByRole('link')).toHaveLength(1);
+    const closed = within(steps()).getByText('Files').closest('[aria-disabled]');
+    expect(closed?.textContent).toContain('Choose both repositories first');
+  });
+
+  it('marks the current step and states each fact', () => {
+    chooseBoth();
+    render(
+      <MemoryRouter initialEntries={['/sources']}>
+        <Stepper />
+      </MemoryRouter>
+    );
+    const files = within(steps()).getByRole('link', { name: /Files/ });
+    expect(files.textContent).toContain('1 + 2 files');
+    expect(files.getAttribute('aria-current')).toBeNull();
+    fireEvent.click(files);
+    expect(files.getAttribute('aria-current')).toBe('step');
+    act(() => useRunStore.getState().apply({ type: 'phase', phase: 'running' }));
+    expect(screen.getByTestId('run-status').textContent).toBe('Working');
+  });
+
+  it('says so when the server does not answer', async () => {
+    serve({});
+    open('/sources');
+    expect(await screen.findByText(/RepoSplice is not answering/)).toBeTruthy();
+  });
+
+  it('opens every page from its address', async () => {
+    for (const path of ['/select', '/stitch', '/review', '/results', '/history', '/settings']) {
+      open(path);
+      const title = await screen.findByRole('heading', { level: 1 }, { timeout: 15_000 });
+      expect(title.textContent, path).not.toBe('');
+      cleanup();
     }
-    expect(STEPS).toHaveLength(5);
+  });
+
+  it('starts at the top when the page, or what it shows, is replaced', () => {
+    const scroll = vi.spyOn(window, 'scrollTo');
+    useRunStore.getState().setRun({ ...IDLE_RUN, phase: 'review' });
+    open('/review');
+    scroll.mockClear();
+    act(() => useRunStore.getState().apply({ type: 'progress', step: 'agent', status: 'running' }));
+    expect(scroll).not.toHaveBeenCalled();
+    act(() => useRunStore.getState().apply({ type: 'phase', phase: 'revising' }));
+    expect(scroll).toHaveBeenCalledWith(0, 0);
+    scroll.mockClear();
+    fireEvent.click(screen.getByTestId('settings-link'));
+    expect(scroll).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('sends an unknown address to the first page', async () => {
+    open('/nowhere');
+    await screen.findByRole('heading', { level: 1 }, { timeout: 15_000 });
+    expect(
+      within(steps())
+        .getByRole('link', { name: /Source/ })
+        .getAttribute('aria-current')
+    ).toBe('step');
   });
 });

@@ -1,104 +1,77 @@
-// P-217 — mandated DiffViewer tests. Same mock-fetch posture as
-// SourcesPage/FileTree tests: local spy + vi.stubGlobal; NO setupFiles, so
-// cleanup + unstubAllGlobals run manually in afterEach.
+// The written files: how they are grouped, read, and left out.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { DiffViewer } from './DiffViewer.js';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PROPOSAL } from '../test/fixtures.js';
+import { countChanges } from './DiffHunk.js';
+import { DiffViewer, type ViewedFile } from './DiffViewer.js';
 
-const File = {
-  added: { path: 'src/new.ts', kind: 'add', newText: 'export const x = 1;\n' },
-  deleted: { path: 'src/gone.ts', kind: 'delete', oldText: 'const gone = true;\n' },
-  modified: { path: 'README.md', kind: 'modify', oldText: '# hello\n', newText: '# hello world\n' },
-} as const;
+afterEach(cleanup);
 
-const FILES_CHANGED = [File.added, File.deleted, File.modified];
-
-let fetchMock: ReturnType<typeof vi.fn>;
-
-function mockOk(files: readonly object[]): void {
-  fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ files }) });
-}
-
-beforeEach(() => {
-  fetchMock = vi.fn();
-  vi.stubGlobal('fetch', fetchMock);
-});
-
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-});
+const open = (path: string) => fireEvent.click(screen.getByTestId(`rail-${path}`));
 
 describe('DiffViewer', () => {
-  it('renders kinds', async () => {
-    mockOk(FILES_CHANGED);
-    render(<DiffViewer />);
-    expect(await screen.findByText('Added (1)')).toBeDefined();
-    expect(screen.getByText('Modified (1)')).toBeDefined();
-    expect(screen.getByText('Deleted (1)')).toBeDefined();
-    expect(screen.getByText(/3 files · 1 added · 1 modified · 1 deleted/)).toBeDefined();
+  it('groups files by who wrote them, and opens the first', () => {
+    render(<DiffViewer files={PROPOSAL.files} />);
+    expect(screen.getByText('Written by the agent (2)')).toBeTruthy();
+    expect(screen.getByText('Made by RepoSplice (1)')).toBeTruthy();
+    expect(screen.getByTestId('diff-repo-a/src/report.js')).toBeTruthy();
+    open('CREDITS.md');
+    expect(screen.queryByTestId('diff-repo-a/src/report.js')).toBeNull();
+    expect(screen.getByTestId('rail-CREDITS.md').getAttribute('aria-current')).toBe('true');
   });
 
-  it('toggles unified split', async () => {
-    mockOk(FILES_CHANGED);
-    render(<DiffViewer />);
-    const section = await screen.findByRole('region', { name: 'proposed diff' });
-    expect(section.dataset.view).toBe('unified');
-    const toggle = screen.getByTestId('toggle-split');
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
-    fireEvent.click(toggle);
-    expect(section.dataset.view).toBe('split');
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  it('switches between one column and side by side', () => {
+    render(<DiffViewer files={PROPOSAL.files} />);
+    const section = screen.getByRole('region', { name: 'Changes' });
+    expect(section.dataset['view']).toBe('unified');
+    fireEvent.click(screen.getByRole('button', { name: 'Side by side' }));
+    expect(section.dataset['view']).toBe('split');
+    expect(screen.getByRole('button', { name: 'Side by side' }).getAttribute('aria-pressed')).toBe(
+      'true'
+    );
   });
 
-  it('toggles whitespace', async () => {
-    const wsOnly = {
-      path: 'ws.txt',
-      kind: 'modify' as const,
-      oldText: 'alpha\nbeta\n',
-      newText: 'alpha \nbeta\n',
-    };
-    mockOk([wsOnly]);
-    render(<DiffViewer />);
-    await screen.findByRole('region', { name: 'proposed diff' });
-    // With whitespace counted, one line changed (and the trailing empty
-    // lines match, so it's +1 -1). Ignoring whitespace, zero changes.
-    expect(screen.getByText(/\+1 -1/)).toBeDefined();
-    const toggle = screen.getByTestId('toggle-whitespace');
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByText(/0 added · 1 modified · 0 deleted · \+0 -0/)).toBeDefined();
+  it('can ignore spaces and tabs', () => {
+    const files: ViewedFile[] = [
+      {
+        path: 'ws.txt',
+        kind: 'modify',
+        origin: 'agent',
+        oldText: 'alpha\nbeta\n',
+        newText: 'alpha \nbeta\n',
+      },
+    ];
+    render(<DiffViewer files={files} />);
+    expect(screen.getByTestId('diff-ws.txt').textContent).toContain('1 added, 1 removed');
+    fireEvent.click(screen.getByLabelText('Ignore spaces and tabs'));
+    expect(screen.getByTestId('diff-ws.txt').textContent).toContain('Only spaces and tabs');
   });
 
-  it('navigates files', async () => {
-    mockOk(FILES_CHANGED);
-    render(<DiffViewer />);
-    await screen.findByRole('region', { name: 'proposed diff' });
-    // Active file defaults to the first loaded; rail click switches it.
-    expect(screen.getByTestId('diff-src/new.ts')).toBeDefined();
-    fireEvent.click(screen.getByTestId('rail-src/gone.ts'));
-    expect(screen.getByTestId('diff-src/gone.ts')).toBeDefined();
-    expect(screen.queryByTestId('diff-src/new.ts')).toBeNull();
+  it('lets only the agent files be left out', () => {
+    const toggle = vi.fn();
+    const path = 'repo-a/test/new.test.js';
+    render(<DiffViewer files={PROPOSAL.files} excluded={new Set([path])} onToggle={toggle} />);
+    expect(within(screen.getByTestId(`rail-${path}`)).getByText('left out')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(`Keep ${path}`));
+    expect(toggle).toHaveBeenCalledWith(path);
+    expect(screen.queryByLabelText('Keep CREDITS.md')).toBeNull();
   });
 
-  it('errors inline', async () => {
-    fetchMock.mockResolvedValue({
-      ok: false,
-      status: 500,
-      json: async () => ({ message: 'dry-run failed' }),
-    });
-    render(<DiffViewer />);
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('dry-run failed');
+  it('says so when nothing was written, or a file cannot be shown', () => {
+    render(<DiffViewer files={[]} />);
+    expect(screen.getByText(/No files were written/)).toBeTruthy();
+    cleanup();
+    render(
+      <DiffViewer files={[{ path: 'logo.png', kind: 'add', origin: 'agent', omitted: true }]} />
+    );
+    expect(screen.getByTestId('diff-logo.png').textContent).toMatch(/too large|not text/);
   });
 });
 
-describe('useProposedDiff plumbing', () => {
-  it('accepts a bare array body', async () => {
-    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => FILES_CHANGED });
-    render(<DiffViewer />);
-    await waitFor(() => expect(screen.getByTestId('rail-README.md')).toBeDefined());
+describe('countChanges', () => {
+  it('does not count the final newline as a line', () => {
+    expect(countChanges('', 'one\ntwo\n')).toEqual({ added: 2, deleted: 0 });
+    expect(countChanges('one\n', 'one\n')).toEqual({ added: 0, deleted: 0 });
   });
 });

@@ -1,11 +1,10 @@
-// P-213 — one virtualized tree row: expand toggle (dirs), tri-state checkbox,
-// icon, name, size. The row is rendered by react-arborist (which owns the
-// expand state and indent); the CHECK state lives in FileTree and flows down.
+// P-213: one row of the file tree. react-arborist owns open state and indent; FileTree
+// owns which files are checked.
 
 import { useEffect, useRef } from 'react';
-import type { JSX } from 'react';
+import type { JSX, MouseEvent } from 'react';
 import type { NodeRendererProps } from 'react-arborist';
-import { ChevronDown, ChevronRight, FileText, Folder } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
 /** A node in the derived hierarchy FileTree builds from the flat entry list. */
 export interface TreeNodeData {
@@ -43,7 +42,7 @@ interface CheckDirState {
 
 export type TreeNodeProps = NodeRendererProps<TreeNodeData> & {
   check: CheckState | CheckDirState;
-  /** File present in BOTH sources (P-214 cross-highlight) — spotlight the row. */
+  /** File present in BOTH sources (P-214). */
   cross?: boolean;
 };
 
@@ -68,53 +67,63 @@ function Check({
       aria-label={label}
       checked={state === 'all'}
       onChange={onCheck}
-      className="h-4 w-4 shrink-0 cursor-pointer"
     />
   );
 }
 
 export function TreeNode({ style, node, check, cross = false }: TreeNodeProps): JSX.Element {
-  const isDir = !node.isLeaf;
   const data = node.data;
+  const toggleOpen = (event: MouseEvent): void => {
+    event.stopPropagation();
+    node.toggle();
+  };
   return (
-    <div
-      style={style}
-      data-cross={cross || undefined}
-      className={`flex h-full items-center gap-1 text-body${cross ? ' text-warning' : ''}`}
-    >
-      {isDir ? (
+    <div style={style} data-cross={cross || undefined} className="tree-row">
+      {node.isLeaf ? (
+        <>
+          {/* Lines file names up with folder names, which have a toggle. */}
+          <span className="w-8 shrink-0" />
+          <label className="flex h-full min-w-0 flex-1 items-center gap-2">
+            <Check
+              state={check.kind === 'file' && check.checked ? 'all' : 'none'}
+              onCheck={() => check.kind === 'file' && check.onToggle(data.path)}
+              label={data.path}
+            />
+            <span className="path truncate" title={data.path}>
+              {data.name}
+            </span>
+          </label>
+          {cross && <span className="text-caption text-muted">in both</span>}
+          <span className="text-caption text-muted">{formatSize(data.size)}</span>
+        </>
+      ) : (
         <>
           <button
             type="button"
+            className="tree-toggle"
             aria-label={`Toggle ${data.name}`}
-            onClick={event => {
-              event.stopPropagation();
-              node.toggle();
-            }}
-            className="shrink-0 cursor-pointer rounded p-0.5 text-muted hover:text-text"
+            aria-expanded={node.isOpen}
+            onClick={toggleOpen}
           >
-            {node.isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {node.isOpen ? (
+              <ChevronDown size={16} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={16} aria-hidden="true" />
+            )}
           </button>
           <Check
             state={check.kind === 'dir' ? check.state : 'none'}
             onCheck={() => check.kind === 'dir' && check.onToggle(data.path)}
             label={data.path}
           />
-          <Folder size={14} className="shrink-0 text-primary" />
-          <span>{data.name}</span>
-        </>
-      ) : (
-        <>
-          {/* Spacer keeps file rows aligned with dir rows (no toggle). */}
-          <span className="w-5 shrink-0" />
-          <Check
-            state={check.kind === 'file' && check.checked ? 'all' : 'none'}
-            onCheck={() => check.kind === 'file' && check.onToggle(data.path)}
-            label={data.path}
-          />
-          <FileText size={14} className="shrink-0 text-muted" />
-          <span>{data.name}</span>
-          <span className="ml-auto text-caption text-muted">{formatSize(data.size)}</span>
+          {/* The toggle button is the keyboard path; clicking the name is a shortcut. */}
+          <span
+            className="path flex h-full min-w-0 flex-1 cursor-pointer items-center truncate font-semibold"
+            title={data.path}
+            onClick={toggleOpen}
+          >
+            {data.name}/
+          </span>
         </>
       )}
     </div>

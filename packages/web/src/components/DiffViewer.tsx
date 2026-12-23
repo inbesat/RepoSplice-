@@ -1,134 +1,115 @@
-// P-217 — the diff review surface: rail of proposed files grouped by kind +
-// the active file's diff pane + unified/split and ignore-whitespace toggles
-// + inline errors. Deliberately decoupled from merge mutation — P-218 mounts
-// this viewer (locked) for the approve/reject gate.
+// P-217: the files a run wrote, grouped by who wrote them, beside the one being read. It
+// only shows files; Review decides what happens to them.
 
 import { useMemo, useState, type JSX } from 'react';
-import { useProposedDiff, type DiffKind, type ProposedDiffFile } from '../hooks/useProposedDiff.js';
-import { DiffHunk, countChanges, normalizeText } from './DiffHunk.js';
+import type { ProposedFile } from '../api/merge.js';
+import type { ConfidenceView } from '../api/confidence.js';
 import { ConfidenceBadge } from './ConfidenceBadge.js';
+import { DiffHunk, KIND_LABEL } from './DiffHunk.js';
+import { PathText } from './kit.js';
 
-const GROUPS: ReadonlyArray<{ kind: DiffKind; label: string }> = [
-  { kind: 'add', label: 'Added' },
-  { kind: 'modify', label: 'Modified' },
-  { kind: 'delete', label: 'Deleted' },
+/** A run may attach a confidence score to a file (P-352). */
+export type ViewedFile = ProposedFile & { readonly confidence?: ConfidenceView };
+
+const GROUPS: readonly { origin: ProposedFile['origin']; label: string }[] = [
+  { origin: 'agent', label: 'Written by the agent' },
+  { origin: 'generated', label: 'Made by RepoSplice' },
 ];
 
-function groupOf(files: readonly ProposedDiffFile[]): Record<DiffKind, ProposedDiffFile[]> {
-  const grouped: Record<DiffKind, ProposedDiffFile[]> = { add: [], modify: [], delete: [] };
-  for (const file of files) grouped[file.kind].push(file);
-  return grouped;
-}
-
-export function DiffViewer(): JSX.Element {
-  const { files, loading, error } = useProposedDiff();
-  const [activePath, setActivePath] = useState<string | null>(null);
+export function DiffViewer({
+  files,
+  excluded,
+  onToggle,
+}: {
+  readonly files: readonly ViewedFile[];
+  readonly excluded?: ReadonlySet<string>;
+  /** Given while a proposal can still change. Only the agent's files can be left out. */
+  readonly onToggle?: (path: string) => void;
+}): JSX.Element {
+  const [activePath, setActivePath] = useState<string | undefined>();
   const [splitView, setSplitView] = useState(false);
   const [ignoreWs, setIgnoreWs] = useState(false);
+  const groups = useMemo(
+    () =>
+      GROUPS.map(group => ({
+        ...group,
+        files: files.filter(file => file.origin === group.origin),
+      })).filter(group => group.files.length > 0),
+    [files]
+  );
+  const active = files.find(file => file.path === activePath) ?? groups[0]?.files[0];
 
-  const grouped = useMemo(() => groupOf(files), [files]);
-  const active: ProposedDiffFile | undefined =
-    files.find(file => file.path === activePath) ?? files[0];
-
-  const totals = useMemo(() => {
-    let added = 0;
-    let deleted = 0;
-    for (const file of files) {
-      const changes = countChanges(
-        normalizeText(file.oldText ?? '', ignoreWs),
-        normalizeText(file.newText ?? '', ignoreWs)
-      );
-      added += changes.added;
-      deleted += changes.deleted;
-    }
-    return { added, deleted };
-  }, [files, ignoreWs]);
-
-  if (loading) return <p className="text-muted">Loading proposed diff…</p>;
-  if (error !== null)
+  if (active === undefined) {
     return (
-      <div role="alert" className="text-body text-danger">
-        ✘ {error}
-      </div>
+      <p className="text-muted">No files were written. The chosen files were only combined.</p>
     );
-  if (files.length === 0) return <p className="text-muted">No proposed changes.</p>;
-
+  }
   return (
-    <section aria-label="proposed diff" data-view={splitView ? 'split' : 'unified'}>
-      <header className="mb-2 flex items-center gap-3">
-        <p className="text-caption text-muted">
-          {files.length} files · {grouped.add.length} added · {grouped.modify.length} modified ·{' '}
-          {grouped.delete.length} deleted · +{totals.added} -{totals.deleted}
-        </p>
-        <button
-          type="button"
-          onClick={() => setSplitView(value => !value)}
-          aria-pressed={splitView}
-          data-testid="toggle-split"
-        >
-          Toggle split view
-        </button>
-        <button
-          type="button"
-          onClick={() => setIgnoreWs(value => !value)}
-          aria-pressed={ignoreWs}
-          data-testid="toggle-whitespace"
-        >
-          Toggle ignore whitespace
-        </button>
-      </header>
-      <div className="md:grid md:grid-cols-[16rem_1fr] md:gap-4">
-        {/* P-231: the rail is a real tablist — ArrowLeft/Right move between
-            tabs, the active tab rents the tab stop (roving tabindex). */}
-        <nav
-          aria-label="changed files"
-          role="tablist"
-          className="space-y-2"
-          onKeyDown={event => {
-            if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-            event.preventDefault();
-            const index = files.findIndex(file => file.path === (active?.path ?? null));
-            const delta = event.key === 'ArrowRight' ? 1 : -1;
-            const next = files[(index + delta + files.length) % files.length];
-            if (next !== undefined) setActivePath(next.path);
-          }}
-        >
-          {GROUPS.map(({ kind, label }) => {
-            const group = grouped[kind];
-            if (group.length === 0) return null;
-            return (
-              <div key={kind}>
-                <p className="text-caption font-semibold text-muted">
-                  {label} ({group.length})
-                </p>
-                {group.map(file => (
-                  <button
-                    key={file.path}
-                    type="button"
-                    role="tab"
-                    onClick={() => setActivePath(file.path)}
-                    aria-selected={file.path === (active?.path ?? null)}
-                    tabIndex={file.path === (active?.path ?? null) ? 0 : -1}
-                    data-testid={`rail-${file.path}`}
-                    className="block w-full text-left text-caption text-muted hover:text-text"
-                  >
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="truncate">{file.path}</span>
-                      <ConfidenceBadge confidence={file.confidence} />
-                    </span>
-                  </button>
-                ))}
-              </div>
-            );
-          })}
-        </nav>
-        <div>
-          {active !== undefined && (
-            <div role="tabpanel" aria-label={active.path}>
-              <DiffHunk file={active} splitView={splitView} ignoreWs={ignoreWs} />
-            </div>
-          )}
+    <section aria-label="Changes" data-view={splitView ? 'split' : 'unified'}>
+      <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1">
+        <div className="segmented" role="group" aria-label="Layout">
+          <button type="button" aria-pressed={!splitView} onClick={() => setSplitView(false)}>
+            One column
+          </button>
+          <button type="button" aria-pressed={splitView} onClick={() => setSplitView(true)}>
+            Side by side
+          </button>
         </div>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={ignoreWs}
+            onChange={event => setIgnoreWs(event.target.checked)}
+          />
+          Ignore spaces and tabs
+        </label>
+      </div>
+      <div className="diff-layout">
+        <nav aria-label="Written files" className="stitch-scroll max-h-[70dvh] overflow-y-auto">
+          {groups.map(group => (
+            <div key={group.origin} className="mb-4">
+              <h2 className="mb-1 font-semibold">
+                {group.label} ({group.files.length})
+              </h2>
+              <ul>
+                {group.files.map(file => {
+                  const out = excluded?.has(file.path) === true;
+                  return (
+                    <li key={file.path} className="flex items-center gap-1">
+                      {onToggle !== undefined && file.origin === 'agent' && (
+                        <label className="grid min-h-11 min-w-11 place-items-center">
+                          <input
+                            type="checkbox"
+                            className="h-[1.125rem] w-[1.125rem]"
+                            checked={!out}
+                            onChange={() => onToggle(file.path)}
+                            aria-label={`Keep ${file.path}`}
+                          />
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        className="file-button"
+                        data-testid={`rail-${file.path}`}
+                        aria-current={file === active}
+                        onClick={() => setActivePath(file.path)}
+                      >
+                        <span className={`path min-w-0 flex-1 ${out ? 'line-through' : ''}`}>
+                          <PathText path={file.path} />
+                        </span>
+                        {file.confidence !== undefined && (
+                          <ConfidenceBadge confidence={file.confidence} />
+                        )}
+                        <span className="hint">{out ? 'left out' : KIND_LABEL[file.kind]}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </nav>
+        <DiffHunk key={active.path} file={active} splitView={splitView} ignoreWs={ignoreWs} />
       </div>
     </section>
   );

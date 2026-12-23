@@ -503,6 +503,61 @@ export function stampUnknownDecisions(
   });
 }
 
+/** Show one human decision in a report that has already been built. */
+export function decideLicense(
+  report: LicenseReportData,
+  decision: PersistedLicenseDecision
+): LicenseReportData {
+  const unknown = stampUnknownDecisions(
+    report.unknown,
+    new Map([[decisionKeyOf(decision.package, decision.version), decision.decision]])
+  );
+  const rows = report.rows.map(row =>
+    row.package === decision.package && row.version === decision.version
+      ? {
+          ...row,
+          decision: decision.decision,
+          reason:
+            decision.decision === 'allow'
+              ? 'unknown-resolved: human allow'
+              : 'unknown-denied: human override',
+        }
+      : row
+  );
+  const count = (wanted: LicenseReportRow['decision']): number =>
+    rows.filter(row => row.decision === wanted).length;
+  const evaluated = evaluateLicense(
+    report.rows.map(row => ({
+      package: row.package,
+      version: row.version,
+      licenses: row.declared,
+    })),
+    DEFAULT_LICENSE_POLICY,
+    new Map(
+      unknown.flatMap(entry =>
+        entry.decision === 'pending'
+          ? []
+          : [[decisionKeyOf(entry.package, entry.version), entry.decision] as const]
+      )
+    )
+  );
+  const denied = count('deny') > 0;
+  return {
+    ...report,
+    rows,
+    unknown,
+    verdict: denied ? 'deny' : evaluated.verdict,
+    blocking: denied || evaluated.blocking,
+    summary: {
+      ...report.summary,
+      allow: count('allow'),
+      review: count('review'),
+      deny: count('deny'),
+      unknown: unknown.filter(entry => entry.decision === 'pending').length,
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -569,9 +624,7 @@ export function renderLicenseReport(
     }`,
     `verdict: ${paint(verdictLevel, data.verdict)} (blocking: ${String(data.blocking)})`,
   ];
-  if (data.verdict !== 'allow') {
-    for (const reason of metadata.reasons) lines.push(`  - ${reason}`);
-  }
+  for (const reason of metadata.reasons) lines.push(`  - ${reason}`);
   lines.push(...renderLicenseTable(data.rows));
   lines.push(`gpl warnings: ${String(data.gplWarnings.length)}`);
   for (const warning of data.gplWarnings) {

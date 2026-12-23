@@ -1,21 +1,21 @@
 // P-323 — `stitch eval run`: the headless corpus harness.
 //
-// The command wires the runner's PORTS to the real core modules (git clone,
-// git filter-repo, the pipeline state machine, the sandbox verifier) and
-// reports the run. Exit codes: 0 = every pair succeeded, 1 = at least one
-// pair failed, 2 = the corpus/usage is unusable.
+// Git ports reuse the core modules. Child-producing pipeline wiring is
+// deferred with P-192, so defaults fail closed rather than score a parent.
+// Exit codes: 0 = every pair succeeded, 1 = at least one pair failed,
+// 2 = corpus/usage/integration is unusable.
 
+import { execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { err, ok } from 'neverthrow';
+import { err, ok, type Result } from 'neverthrow';
 import {
   cloneRepo,
+  createGit,
   DEFAULT_SUBSET_SIZE,
   EvalRunner,
   evalPairSchema,
   extractPathsViaFilterRepo,
-  runPipeline,
-  scoreBuild,
   selectSubset,
   type EvalPorts,
   type StitchError,
@@ -45,55 +45,110 @@ export interface EvalRunDeps {
   readonly runner?: EvalRunner;
 }
 
-/** The corpus ecosystems (P-320) mapped onto the core's ecosystem names. */
-
 function messageOf(error: StitchError): string {
   return 'message' in error && typeof error.message === 'string' ? error.message : error.code;
 }
 
-/** The default ports: the REAL core modules, no duplication. */
+/** Abort requests termination; wait for close before releasing any pool slot. */
+async function runEvalCommand(
+  file: string,
+  args: readonly string[],
+  cwd: string,
+  signal?: AbortSignal
+): Promise<string> {
+  let child: ReturnType<typeof execFile>;
+  const result = new Promise<string>((resolve, reject) => {
+    child = execFile(
+      file,
+      [...args],
+      {
+        cwd,
+        timeout: 300_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      (error, stdout) => {
+        if (error !== null) reject(error);
+        else resolve(stdout);
+      }
+    );
+  });
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  try {
+    return await result;
+  } finally {
+    await closed;
+  }
+}
+
+function integrationUnavailable(): Result<never, StitchError> {
+  return err({
+    code: 'CONFIG_ERROR',
+    field: 'eval.integration',
+    message:
+      'eval: real child-producing integration is unavailable (P-192 wiring deferred); inject working agent and child-sandbox ports. Parent repositories are not scored.',
+  });
+}
+
+/** Reuse git modules; fail closed until the deferred child integration exists. */
 export function defaultEvalPorts(): EvalPorts {
   return {
-    clone: async (url, targetDir) => cloneRepo({ url, targetDir, shallow: true, depth: 1 }),
-    extract: async (repoPath, paths) =>
-      extractPathsViaFilterRepo({
-        repoPath,
-        paths: [...paths],
-        targetSubdir: paths[0]?.replace(/^\.\//, '') ?? 'root',
-      }),
-    agent: async context => {
-      // The pipeline IS the agent loop; this phase drives it with an empty
-      // handler set (the pipeline skips a stage without a handler by its own
-      // contract). The AI stage handlers arrive with the scoring phase
-      // (P-324) — the port is the seam (ADR-131).
-      const pipeline = await runPipeline({
-        handlers: {},
-        commitTarget: context.workDir,
-        ...(context.signal !== undefined ? { signal: context.signal } : {}),
-      });
-      if (pipeline.isErr()) return err(pipeline.error);
-      return ok({ tokens: 0, cost: 0 });
+    clone: async (url, targetDir, options) => {
+      if (options === undefined || !/^[0-9a-f]{40}$/.test(options.sha)) {
+        return err({
+          code: 'CONFIG_ERROR',
+          field: 'sha',
+          message: 'eval clone requires a full pinned commit SHA',
+        });
+      }
+      const { sha, signal } = options;
+      const cloned = await cloneRepo(
+        { url, targetDir, shallow: false },
+        {
+          createGit: config => {
+            const git = createGit(config);
+            return {
+              clone: (source, target, args = []) =>
+                runEvalCommand('git', ['clone', ...args, '--', source, target], targetDir, signal),
+              status: () => git.status(),
+            };
+          },
+        }
+      );
+      if (cloned.isErr()) return cloned;
+      try {
+        await runEvalCommand('git', ['checkout', '--detach', sha], targetDir, signal);
+        const head = await runEvalCommand('git', ['rev-parse', 'HEAD'], targetDir, signal);
+        if (head.trim() !== sha)
+          return err({
+            code: 'GIT_ERROR',
+            message: `eval clone did not checkout pinned commit ${sha}`,
+          });
+        return ok(targetDir);
+      } catch {
+        return err({
+          code: 'GIT_ERROR',
+          message: `eval clone could not checkout/verify pinned commit ${sha}`,
+        });
+      }
     },
-    sandbox: async context => {
-      // P-324: the real sandbox scoring (build + test verification, the
-      // logs and the artifacts dir) — the verdict is no longer read loosely.
-      const score = await scoreBuild({
-        ecosystem: context.pair.ecosystem,
-        repoPath: context.repoB,
-        outputDir: join(context.workDir, 'sandbox'),
-        ...(context.signal !== undefined ? { signal: context.signal } : {}),
-      });
-      if (score.isErr()) return err(score.error);
-      const value = score.value;
-      return ok({
-        buildPass: value.buildPass,
-        buildLogs: value.buildLogs,
-        testLogs: value.testLogs,
-        buildDurationMs: value.buildDurationMs,
-        testDurationMs: value.testDurationMs,
-        ...(value.artifactsDir !== undefined ? { artifactsDir: value.artifactsDir } : {}),
-      });
-    },
+    extract: async (repoPath, paths, signal) =>
+      extractPathsViaFilterRepo(
+        {
+          repoPath,
+          paths: [...paths],
+          targetSubdir: paths[0]?.replace(/^\.\//, '') ?? 'root',
+        },
+        {
+          filterRepo: async (args, cwd) => ({
+            stdout: await runEvalCommand('git-filter-repo', args, cwd, signal),
+            stderr: '',
+          }),
+          git: (args, cwd) => runEvalCommand('git', args, cwd, signal),
+        }
+      ),
+    agent: async () => integrationUnavailable(),
+    sandbox: async () => integrationUnavailable(),
     now: () => Date.now(),
     mkdirp: async dir => {
       await mkdir(dir, { recursive: true });
@@ -121,6 +176,10 @@ export async function evalRun(options: EvalRunOptions, deps: EvalRunDeps = {}): 
     return 2;
   }
 
+  if (deps.runner === undefined) {
+    const unavailable = integrationUnavailable();
+    if (unavailable.isErr()) process.stderr.write(`${messageOf(unavailable.error)}\n`);
+  }
   const runner = deps.runner ?? new EvalRunner(defaultEvalPorts());
   // P-328: a subset run writes the selected pairs to <outputDir>/subset and
   // runs the runner on THAT file — the runner itself stays untouched.
@@ -153,11 +212,20 @@ export async function evalRun(options: EvalRunOptions, deps: EvalRunDeps = {}): 
       return 2;
     }
   }
-  const result = await runner.run(corpusPath, {
-    outputDir,
-    parallel,
-    ...(timeoutRaw !== undefined ? { timeoutMs: timeoutRaw } : {}),
-  });
+  const controller = new AbortController();
+  const onInterrupt = (): void => controller.abort();
+  process.on('SIGINT', onInterrupt);
+  let result: Awaited<ReturnType<EvalRunner['run']>>;
+  try {
+    result = await runner.run(corpusPath, {
+      outputDir,
+      parallel,
+      signal: controller.signal,
+      ...(timeoutRaw !== undefined ? { timeoutMs: timeoutRaw } : {}),
+    });
+  } finally {
+    process.off('SIGINT', onInterrupt);
+  }
   if (result.isErr()) {
     process.stderr.write(`eval: ${messageOf(result.error)}\n`);
     return 2;

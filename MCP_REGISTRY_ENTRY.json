@@ -18,8 +18,8 @@
     "subscribe_job_events"
   ],
   "installation": {
-    "stdio": "claude mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server",
-    "http": "opencode mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server --http"
+    "stdio": "claude mcp add repo-stitcher -- bun packages/mcp/src/index.ts",
+    "http": "opencode mcp add repo-stitcher -- bun packages/mcp/src/index.ts --http"
   },
   "documentation": "https://github.com/inbesat/RepoSplice-/blob/main/MCP_QUICKSTART.md",
   "status": "not submitted"

@@ -1,17 +1,20 @@
-// P-231 — the axe gate: key screens scan clean, and the two keyboard
-// models (tree arrows, diff tabs) behave like native widgets.
+// P-231: every page scans clean, and the file tree works from the keyboard. The tabs'
+// keyboard is tested in components/kit.test.tsx.
 //
 // jsdom has no layout engine, so 'color-contrast' is disabled for the
 // scan (P-209's token tests own contrast); any further exclusion gets
 // recorded in ADR-116 rather than silently dropped.
 
 import 'axe-core';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DiffViewer } from '../components/DiffViewer.js';
 import { FileTree } from '../components/FileTree.js';
 import { AppShellRoutes } from '../router.js';
+import { useRunStore } from '../store/run.js';
+import { useSourcesStore } from '../store/selection.js';
+import { chooseBoth, PROPOSAL, REVIEW, SETTINGS } from '../test/fixtures.js';
+import { serve } from '../test/server.js';
 
 interface AxeViolation {
   id: string;
@@ -42,60 +45,62 @@ const TREE = [
   { path: 'src/a.ts', type: 'file', size: 512 },
 ];
 
-const DIFF_FILES = {
-  files: [
-    { path: 'src/new.ts', kind: 'add', newText: 'export const x = 1;\n' },
-    { path: 'src/gone.ts', kind: 'delete', oldText: 'const gone = true;\n' },
-  ],
+const SERVER = {
+  '/api/repos/sources': { sources: [] },
+  '/api/repos/r1/tree': { entries: TREE },
+  '/api/repos/r2/tree': { entries: TREE },
+  '/api/merge/current': REVIEW,
+  '/api/merge/proposed-diff': PROPOSAL,
+  '/api/settings': SETTINGS,
+  '/api/sandbox/capabilities': { backend: 'docker' },
+  '/api/jobs': { jobs: [] },
 };
 
 describe('a11y (P-231)', () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
-
   beforeEach(() => {
     document.documentElement.lang = 'en';
-    document.title = 'stitch';
-    fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ sources: [], entries: [], files: [] }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
+    document.title = 'RepoSplice';
+    chooseBoth();
+    serve(SERVER);
   });
 
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    useSourcesStore.getState().reset();
+    useRunStore.getState().reset();
   });
 
-  it('axe clean sources', async () => {
+  it.each([
+    ['/sources', 'heading'],
+    ['/select', 'tree'],
+    ['/stitch', 'link'],
+    ['/review', 'tablist'],
+    ['/results', 'link'],
+    ['/history', 'heading'],
+    ['/settings', 'form'],
+  ])('%s has no axe violations', async (path, ready) => {
     render(
-      <MemoryRouter initialEntries={['/sources']}>
+      <MemoryRouter initialEntries={[path]}>
         <AppShellRoutes />
       </MemoryRouter>
     );
-    await screen.findByText('Welcome to stitch', undefined, { timeout: 15000 });
-    const violations = await scan();
-    expect(violations).toEqual([]);
-  });
-
-  it('axe clean select', async () => {
-    render(
-      <MemoryRouter initialEntries={['/select']}>
-        <AppShellRoutes />
-      </MemoryRouter>
+    const main = within(screen.getByRole('main'));
+    await waitFor(
+      () => {
+        expect(main.getByRole('heading', { level: 1 })).toBeTruthy();
+        if (ready === 'form') expect(main.getByTestId('agent-status')).toBeTruthy();
+        else expect(main.getAllByRole(ready).length).toBeGreaterThan(0);
+        expect(main.queryByText(/^(Loading|Reading)/)).toBeNull();
+      },
+      { timeout: 15_000 }
     );
-    await screen.findByText(/file tree loads here/);
-    const violations = await scan();
-    expect(violations).toEqual([]);
+    expect(await scan()).toEqual([]);
   });
 
   it('tree keyboard', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ entries: TREE }),
-    });
     render(<FileTree source={SOURCE} height={300} />);
-    await screen.findByText('src');
+    await screen.findByRole('treeitem', { name: /src/ });
     const tree = screen.getByRole('tree');
     const rowSrc = within(tree).getAllByRole('treeitem')[0] as HTMLElement;
     // ArrowRight expands the focused directory (arborist's store update
@@ -112,26 +117,5 @@ describe('a11y (P-231)', () => {
     // ArrowUp moves back.
     fireEvent.keyDown(rows[1] as HTMLElement, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(rows[0]);
-  });
-
-  it('tabs keyboard', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => DIFF_FILES,
-    });
-    render(<DiffViewer />);
-    await screen.findByTestId('diff-src/new.ts');
-    let tabs = screen.getAllByRole('tab');
-    expect(tabs.length).toBe(2);
-    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
-    // ArrowRight moves selection to the second tab.
-    fireEvent.keyDown(tabs[0] as HTMLElement, { key: 'ArrowRight' });
-    await screen.findByTestId('diff-src/gone.ts');
-    tabs = screen.getAllByRole('tab');
-    expect(tabs[1]?.getAttribute('aria-selected')).toBe('true');
-    expect(tabs[0]?.getAttribute('aria-selected')).toBe('false');
-    // ArrowLeft wraps selection back.
-    fireEvent.keyDown(tabs[1] as HTMLElement, { key: 'ArrowLeft' });
-    await screen.findByTestId('diff-src/new.ts');
   });
 });

@@ -1,48 +1,60 @@
-// P-209 — the semantic tokens as typed constants.
+// P-209: the semantic tokens as typed constants.
 //
-// ONE source of truth would be CSS (tokens.css); TS constants are the MIRROR
-// that code can import without parsing CSS, and tokens.test.ts guards the two
-// stay in sync (every hex below must appear in tokens.css). Values match the
-// `.dark`-class palette chosen for P-226's class-based variant (see the tokens
-// header comment for the light/dark split).
+// CSS (tokens.css) is the source; these constants mirror it for code that cannot
+// parse CSS, and tokens.test.ts keeps the two in step. What each colour means is
+// written down in packages/web/DESIGN.md.
 
 export interface SizeLeading {
   readonly size: string;
   readonly leading: string;
 }
 
-/** The nine semantic roles (the CSS custom properties they map to is mechanical: `--${role}`). */
+/** The semantic roles. Each maps to the CSS custom property `--${role}`. */
 export type TokenRole =
-  'bg' | 'surface' | 'text' | 'muted' | 'border' | 'primary' | 'success' | 'warning' | 'danger';
+  | 'bg'
+  | 'surface'
+  | 'text'
+  | 'muted'
+  | 'border'
+  | 'primary'
+  | 'success'
+  | 'warning'
+  | 'danger'
+  | 'origin-a'
+  | 'origin-b';
 
 export const LIGHT_TOKENS: Readonly<Record<TokenRole, string>> = {
-  bg: '#ffffff',
-  surface: '#f5f7ff',
-  text: '#1c2540',
-  muted: '#5c6579',
-  border: '#d8dfef',
-  primary: '#3a5bd0',
-  success: '#1a7f37',
-  warning: '#9a6700',
-  danger: '#b42318',
+  bg: '#f1f3f4',
+  surface: '#ffffff',
+  text: '#13181c',
+  muted: '#4f5a62',
+  border: '#c6ced3',
+  primary: '#13181c',
+  success: '#19693b',
+  warning: '#665500',
+  danger: '#b01c2e',
+  'origin-a': '#0a58a8',
+  'origin-b': '#a8420a',
 };
 
 export const DARK_TOKENS: Readonly<Record<TokenRole, string>> = {
-  bg: '#10142a',
-  surface: '#1c2342',
-  text: '#e8edff',
-  muted: '#97a1c0',
-  border: '#303a5e',
-  primary: '#7095f2',
-  success: '#3fb950',
-  warning: '#d29922',
-  danger: '#f85149',
+  bg: '#0f1214',
+  surface: '#181c1f',
+  text: '#e7ebed',
+  muted: '#a0abb2',
+  border: '#374047',
+  primary: '#e7ebed',
+  success: '#5cc98a',
+  warning: '#d9c04a',
+  danger: '#ff8a8f',
+  'origin-a': '#7cb8f2',
+  'origin-b': '#f3a06a',
 };
 
 /** The four-step type scale: CSS vars `--text-*` / `--lh-*`. */
 export const TYPOGRAPHY: Readonly<Record<'display' | 'title' | 'body' | 'caption', SizeLeading>> = {
-  display: { size: '2.25rem', leading: '2.75rem' },
-  title: { size: '1.25rem', leading: '1.75rem' },
+  display: { size: '1.875rem', leading: '2.25rem' },
+  title: { size: '1.1875rem', leading: '1.625rem' },
   body: { size: '1rem', leading: '1.5rem' },
   caption: { size: '0.875rem', leading: '1.25rem' },
 };
@@ -59,19 +71,22 @@ export const SPACING: Readonly<Record<'1' | '2' | '3' | '4' | '5' | '6' | '7' | 
   8: '4rem',
 };
 
-/** Corner radii: CSS vars `--radius-sm/md/lg`. */
+/** Corner radii: controls, panes, dialogs. CSS vars `--radius-sm/md/lg`. */
 export const RADIUS: Readonly<Record<'sm' | 'md' | 'lg', string>> = {
   sm: '0.25rem',
-  md: '0.5rem',
-  lg: '0.75rem',
+  md: '0.375rem',
+  lg: '0.5rem',
 };
 
-/** Elevation steps: CSS vars `--shadow-sm/md/lg` (alpha grows with depth). */
+/** Elevation, for surfaces that sit above the page. CSS vars `--shadow-sm/md/lg`. */
 export const SHADOWS: Readonly<Record<'sm' | 'md' | 'lg', string>> = {
-  sm: '0 1px 2px rgb(28 37 64 / 0.08)',
-  md: '0 2px 8px rgb(28 37 64 / 0.12)',
-  lg: '0 8px 24px rgb(28 37 64 / 0.16)',
+  sm: '0 1px 2px rgb(19 24 28 / 0.1)',
+  md: '0 -4px 16px rgb(19 24 28 / 0.1)',
+  lg: '0 12px 32px rgb(19 24 28 / 0.24)',
 };
 
-/** The single sans stack (Inter variable, loaded in main.tsx). */
-export const FONT_SANS = "'Inter Variable', 'Inter', ui-sans-serif, system-ui, sans-serif";
+/** Text and code stacks. Both faces are bundled (loaded in main.tsx). */
+export const FONT_SANS =
+  "'Atkinson Hyperlegible Next Variable', ui-sans-serif, system-ui, sans-serif";
+export const FONT_MONO =
+  "'Atkinson Hyperlegible Mono Variable', ui-monospace, 'Cascadia Mono', monospace";

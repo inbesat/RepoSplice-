@@ -10,7 +10,7 @@
 //   it('renders status summary')   it('emits json')   it('shows sandbox availability')
 //   it('shows checksum verify')    it('read only exit 0')   + 1 no-mutation extra
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,7 @@ import { err, ok, type Result } from 'neverthrow';
 import {
   CHECKSUM_MANIFEST_FILENAME,
   HilQueue,
+  PROVIDER_ENV_KEYS,
   ProvenanceAudit,
   buildChecksumManifest,
   renderChecksumFile,
@@ -123,7 +124,12 @@ async function seedStateDb(path?: string): Promise<DbLike> {
 // ---------------------------------------------------------------------------
 
 let tempRoots: string[] = [];
+// The developer's own keys must not decide what these reports say.
+beforeEach(() => {
+  for (const name of Object.values(PROVIDER_ENV_KEYS)) if (name !== '') vi.stubEnv(name, '');
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
   tempRoots = [];
 });

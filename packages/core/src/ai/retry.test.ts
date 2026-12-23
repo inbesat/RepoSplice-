@@ -41,6 +41,14 @@ describe('P-138 retry: withRetry', () => {
     expect(fn).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the message of a thrown plain ProviderError object', async () => {
+    const result = await withRetry(
+      () => Promise.reject({ type: 'auth', message: 'The API key was rejected', retryable: false }),
+      { attempts: 1, retryable: () => false }
+    );
+    expect(result._unsafeUnwrapErr()).toMatchObject({ message: 'The API key was rejected' });
+  });
+
   it('succeeds after N retries', async () => {
     const fn = vi
       .fn()

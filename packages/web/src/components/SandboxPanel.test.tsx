@@ -1,13 +1,12 @@
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SandboxPanel } from './SandboxPanel.js';
-import { useSandboxStore } from '../store/sandbox.js';
-import type { SandboxResult } from '../api/sandbox.js';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SandboxEvidence } from '../api/sandbox.js';
+import { Refusal, serve } from '../test/server.js';
+import { SandboxPanel, SandboxView } from './SandboxPanel.js';
 
-const CAPS = { backend: 'docker' };
-
-const RESULT: SandboxResult = {
-  jobId: 'j1',
+const FAILED: SandboxEvidence = {
+  image: 'oven/bun:1.1',
+  network: false,
   build: { status: 'failed', exit: 1, durationMs: 4200, command: 'bun run build' },
   tests: {
     passed: 7,
@@ -15,42 +14,10 @@ const RESULT: SandboxResult = {
     skipped: 0,
     failures: [{ name: 'math adds', message: 'expected 2 to be 3' }],
   },
-  logs: [
-    { name: 'build', lines: ['+ bun run build', 'error TS2345 boom', 'warning deprecated API'] },
-    { name: 'tests', lines: ['ok 1 math adds', 'not ok 2 ui renders'] },
-  ],
-  artifacts: [{ path: 'out/dist.tar.gz', size: 2048 }],
+  logs: [{ name: 'Build', lines: ['+ bun run build', 'error TS2345 boom'] }],
   limits: { timeoutMs: 900_000, memoryMb: 512 },
   verdict: 'fail',
 };
-
-const WARN_RESULT: SandboxResult = {
-  ...RESULT,
-  build: { ...RESULT.build, status: 'ok', exit: 0 },
-  verdict: 'warn',
-};
-
-const fetchMock = vi.fn();
-
-function mockDispatch() {
-  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/api/sandbox/result/')) {
-      return { ok: true, json: async () => RESULT };
-    }
-    if (url.includes('/api/sandbox/capabilities')) {
-      return { ok: true, json: async () => CAPS };
-    }
-    throw new Error(`unexpected fetch: ${url}`);
-  });
-}
-
-beforeEach(() => {
-  useSandboxStore.getState().reset();
-  fetchMock.mockReset();
-  vi.stubGlobal('fetch', fetchMock);
-  mockDispatch();
-});
 
 afterEach(() => {
   cleanup();
@@ -58,84 +25,37 @@ afterEach(() => {
 });
 
 describe('SandboxPanel', () => {
-  it('renders capabilities', async () => {
+  it('reports the verdict, the build and each failed test', async () => {
+    serve({ '/api/sandbox/j1': { ...FAILED, jobId: 'j1' } });
     render(<SandboxPanel jobId="j1" />);
-    const badge = await screen.findByTestId('sandbox-backend');
-    expect(badge.textContent).toBe('docker');
-  });
-
-  it('build tests cards', async () => {
-    render(<SandboxPanel jobId="j1" />);
-    const build = await screen.findByLabelText('sandbox build');
-    expect(build.textContent).toContain('failed');
-    expect(build.textContent).toContain('exit 1');
-    const tests = screen.getByLabelText('sandbox tests');
-    expect(tests.textContent).toContain('7 passed');
-    expect(tests.textContent).toContain('1 failed');
-    expect(tests.textContent).toContain('expected 2 to be 3');
-  });
-  it('renders logs', async () => {
-    render(<SandboxPanel jobId="j1" />);
-    const toggle = await screen.findByRole('button', { name: /Log: build/ });
-    fireEvent.click(toggle);
-    const log = await screen.findByText(/error TS2345 boom/);
-    expect(log.className).toContain('text-danger');
-    expect(screen.getByText(/warning deprecated API/).className).toContain('text-warning');
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  });
-
-  it('artifacts', async () => {
-    render(<SandboxPanel jobId="j1" />);
-    const link = await screen.findByRole('link', { name: /out\/dist\.tar\.gz/ });
-    expect(link.getAttribute('download')).not.toBeNull();
-    expect(screen.getByLabelText('sandbox artifacts').textContent).toContain('out/dist.tar.gz');
-  });
-
-  it('verdict gates approve', async () => {
-    const { rerender } = render(<SandboxPanel jobId="j1" />);
-    // P-315: explicit waits — the default 1 s RTL timeout is too tight when
-    // the root suite runs the files in parallel.
-    await screen.findByTestId('sandbox-verdict', undefined, { timeout: 15_000 });
-    expect(screen.getByTestId('sandbox-verdict').textContent).toContain('verdict: fail');
-    let store = useSandboxStore.getState();
-    expect(store.sandboxPass).toBe(false);
-    expect(store.blockers).toEqual([
-      'sandbox failed — the merged C must build and test green before approval',
-    ]);
-    // warn blocks until acknowledged
-    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/api/sandbox/result/')) {
-        return { ok: true, json: async () => WARN_RESULT };
-      }
-      return { ok: true, json: async () => CAPS };
-    });
-    rerender(<SandboxPanel jobId="j2" key="j2" />);
-    await screen.findByTestId('sandbox-verdict', undefined, { timeout: 15_000 });
-    expect(screen.getByTestId('sandbox-verdict').textContent).toContain('verdict: warn');
-    store = useSandboxStore.getState();
-    expect(store.sandboxPass).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: /Acknowledge warning/ }));
-    await vi.waitFor(
-      () => {
-        expect(useSandboxStore.getState().sandboxPass).toBe(true);
-      },
-      { timeout: 15_000 }
+    expect((await screen.findByTestId('sandbox-verdict')).textContent).toBe(
+      'Failed. Checked in a Docker container with no network access.'
     );
-    expect(useSandboxStore.getState().blockers).toEqual([]);
-  }, 60_000);
+    expect(screen.getByText('Failed with exit code 1')).toBeTruthy();
+    expect(screen.getByLabelText('Failed tests').textContent).toContain('expected 2 to be 3');
+    expect(screen.getByTestId('sandbox-limits').textContent).toContain('900 s and 512 MB');
+    fireEvent.click(screen.getByRole('button', { name: /^Build/ }));
+    expect(screen.getByText(/error TS2345 boom/)).toBeTruthy();
+  });
 
-  it('surfaces a failed sandbox fetch inline', async () => {
-    fetchMock.mockReset();
-    fetchMock.mockImplementation(async () => ({
-      ok: false,
-      status: 500,
-      json: async () => ({ message: 'sandbox job not found' }),
-    }));
+  it('does not invent a test count', () => {
+    const tests = { passed: 0, failed: 0, skipped: 0, exit: 0, failures: [] };
+    render(<SandboxView evidence={{ ...FAILED, tests, verdict: 'pass' }} />);
+    expect(screen.getByText(/did not print a count/)).toBeTruthy();
+    expect(screen.queryByText(/0 passed/)).toBeNull();
+  });
+
+  it('says when a script does not exist', () => {
+    const { logs, limits } = FAILED;
+    render(<SandboxView evidence={{ logs, limits, network: true, verdict: 'pass' }} />);
+    expect(screen.getByText('Neither repository has a build script.')).toBeTruthy();
+    expect(screen.getByText('Neither repository has a test script.')).toBeTruthy();
+    expect(screen.getByTestId('sandbox-verdict').textContent).toContain('could use the network');
+  });
+
+  it('shows why the results could not be read', async () => {
+    serve({ '/api/sandbox/j1': new Refusal(404, 'Unknown run.') });
     render(<SandboxPanel jobId="j1" />);
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('sandbox job not found');
-    // unloaded result -> store untouched
-    expect(useSandboxStore.getState().loaded).toBe(false);
+    expect((await screen.findByRole('alert')).textContent).toContain('Unknown run.');
   });
 });

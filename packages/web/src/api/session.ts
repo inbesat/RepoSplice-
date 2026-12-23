@@ -1,15 +1,6 @@
-// P-230 — session export/import.
-//
-// SessionBundle is the wire type shared by exportSession/importSession/coerceBundle —
-// ONE shape so export and import cannot drift (the P-230 handoff rule). The server
-// endpoints (/api/session/export, /api/session/import) do not exist yet (P-192
-// deferred): both are client contracts in the established repos.ts pattern — plain
-// async, throw new Error(await describeFailure(response)) on !ok.
-//
-// resolutions / licenseDecisions are wire-level records the SERVER applies at restore
-// time (P-200/P-215): the client holds no granular store for them (deps store is a
-// boolean; license panel decisions are local state), so applyBundle restores only
-// sources + selections — the parts the client owns.
+// P-230: saving a setup to a file and opening it again. Export, import and coerceBundle
+// share one wire type, so they cannot drift apart. The server keeps the dependency and
+// licence decisions of a bundle; the page restores the repositories and the chosen files.
 
 import { describeFailure } from './repos.js';
 import type { SourceRecord } from './repos.js';
@@ -43,33 +34,53 @@ export function coerceBundle(raw: unknown): SessionBundle {
   };
 }
 
-/** Restore the client-owned slices into the stores (id-dedupe is addSource's). */
-export function applyBundle(bundle: SessionBundle): void {
+/** Put a bundle on screen: its repositories first in their slots, then its files. */
+export function applyBundle(bundle: Pick<SessionBundle, 'sources' | 'selection'>): void {
   const store = useSourcesStore.getState();
-  for (const record of bundle.sources.A) store.addSource('A', record);
-  for (const record of bundle.sources.B) store.addSource('B', record);
+  const [sourceA] = bundle.sources.A;
+  const [sourceB] = bundle.sources.B;
+  if (sourceA !== undefined) store.chooseSource('A', sourceA);
+  if (sourceB !== undefined) store.chooseSource('B', sourceB);
   if (bundle.selection.A.length > 0) store.setSelection('A', bundle.selection.A);
   if (bundle.selection.B.length > 0) store.setSelection('B', bundle.selection.B);
 }
 
+/**
+ * The server knows the decisions and the last run; the page knows what is chosen now.
+ * What is on screen wins, because that is what the person thinks they are saving.
+ */
 export async function exportSession(): Promise<SessionBundle> {
   const response = await fetch('/api/session/export');
   if (!response.ok) throw new Error(await describeFailure(response));
-  return coerceBundle(await response.json());
+  const bundle = coerceBundle(await response.json());
+  const { sourcesA, sourcesB, selectionA, selectionB } = useSourcesStore.getState();
+  if (sourcesA.length === 0 && sourcesB.length === 0) return bundle;
+  return {
+    ...bundle,
+    sources: { A: sourcesA.slice(0, 1), B: sourcesB.slice(0, 1) },
+    selection: { A: [...selectionA], B: [...selectionB] },
+  };
 }
 
-/** Returns the server's restoration warnings (e.g. refs that no longer resolve). */
-export async function importSession(bundle: SessionBundle): Promise<{ warnings: string[] }> {
+export interface ImportedSession {
+  /** What could not be restored, e.g. a branch that no longer exists. */
+  readonly warnings: string[];
+  /** The repositories as this server knows them. Their ids differ between machines. */
+  readonly sources: SessionBundle['sources'];
+}
+
+export async function importSession(bundle: SessionBundle): Promise<ImportedSession> {
   const response = await fetch('/api/session/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(bundle),
   });
   if (!response.ok) throw new Error(await describeFailure(response));
-  const body = (await response.json()) as { warnings?: unknown };
+  const body = (await response.json()) as Partial<ImportedSession>;
   return {
     warnings: Array.isArray(body.warnings)
-      ? body.warnings.filter((w): w is string => typeof w === 'string')
+      ? body.warnings.filter((warning): warning is string => typeof warning === 'string')
       : [],
+    sources: body.sources ?? { A: [], B: [] },
   };
 }

@@ -367,15 +367,18 @@ describe('P-123 report: per-package decisions from captures', () => {
 });
 
 describe('P-123 report: aggregateLicenseReport with injected gpl warnings', () => {
-  it('uses the provided gplWarnings array and builds dual decisions', () => {
+  it('filters provided warnings from unselected OR branches and builds dual decisions', () => {
     const declared = [makeDeclared('foo', 'MIT OR GPL-3.0-only')];
     const gpl = [makeGplWarning('foo', 'GPL-3.0-only')];
 
     const report = aggregateLicenseReport(declared, permissivePolicy, allowMatrix, gpl);
 
-    expect(report.gplWarnings).toEqual(gpl);
+    expect(report.gplWarnings).toEqual([]);
     expect(report.dual).toHaveLength(1);
     expect(report.dual[0]?.expression).toBe('MIT OR GPL-3.0-only');
+    expect(report.dual[0]?.recommended).toBe('MIT');
+    expect(report.verdict).toBe('allow');
+    expect(report.blocking).toBe(false);
   });
 });
 

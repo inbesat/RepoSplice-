@@ -25,6 +25,11 @@ import { createApiDocsApp, createApiValidationPlugin } from '../api/openapi.serv
 import { STITCH_VERSION } from '../program.js';
 import { FALLBACK_HTML, mountStatic } from './static.js';
 import { createWsHub, echoMessage, type WsHub } from './ws.js';
+import {
+  createBrowserWorkspace,
+  localOnly,
+  type BrowserWorkspaceOptions,
+} from './browser-workspace.js';
 
 /** JSON body of GET /health. */
 export type HealthBody = {
@@ -52,6 +57,7 @@ export interface ServeData {
 
 /** Everything the app needs, all optional with honest defaults. */
 export interface CreateAppOptions {
+  browserWorkspace?: BrowserWorkspaceOptions;
   /** The event hub behind `/ws`. Default: a fresh hub. */
   hub?: WsHub;
   /** Where the built web UI lives (`packages/web/dist`, P-235). `--no-web` omits it. */
@@ -87,10 +93,14 @@ export function createApp(options: CreateAppOptions = {}) {
         set.headers['access-control-allow-origin'] = allow;
       }
     })
+    // Job history names local folders, so it gets the same guard as the workspace.
+    .onBeforeHandle(({ request, path }) =>
+      options.browserWorkspace !== undefined && path.startsWith('/api/')
+        ? localOnly(request, options.corsOrigin ?? DEFAULT_CORS_ORIGIN)
+        : undefined
+    )
     .get('/health', (): HealthBody => ({ ok: true, service: 'stitch', version: STITCH_VERSION }))
-    .get('/api/provenance', () => data.provenance?.() ?? null)
     .get('/api/jobs', () => data.jobs?.() ?? [])
-    .get('/api/settings', () => data.settings?.() ?? null)
     // P-252: the contract's own routes and the inbound-body gate (ADR-176).
     .use(createApiValidationPlugin())
     .use(createApiDocsApp())
@@ -99,13 +109,18 @@ export function createApp(options: CreateAppOptions = {}) {
     .options('/*', () => {
       const allow = options.corsOrigin ?? DEFAULT_CORS_ORIGIN;
       const headers: Record<string, string> = {
-        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-methods': 'GET, POST, PATCH, OPTIONS',
         'access-control-allow-headers': 'content-type',
       };
       if (allow !== false) headers['access-control-allow-origin'] = allow;
       return new Response(null, { status: 204, headers });
     })
     .ws('/ws', {
+      // Browsers do not apply CORS to sockets, so the origin is checked here.
+      beforeHandle: ({ request }) =>
+        options.browserWorkspace === undefined
+          ? undefined
+          : localOnly(request, options.corsOrigin ?? DEFAULT_CORS_ORIGIN),
       open(ws) {
         // Every socket subscribes to EVERY topic: the envelope's `topic` field
         // lets the client filter, instead of a per-socket negotiation.
@@ -125,6 +140,19 @@ export function createApp(options: CreateAppOptions = {}) {
   // router prefers literal paths), and everything else is an asset or an SPA
   // route. Without a build, the friendly page answers instead (P-193).
   const webDist = options.webDist;
+  if (options.browserWorkspace !== undefined) {
+    app.use(
+      createBrowserWorkspace(
+        options.browserWorkspace,
+        hub,
+        options.corsOrigin ?? DEFAULT_CORS_ORIGIN
+      )
+    );
+  } else {
+    app
+      .get('/api/provenance', () => data.provenance?.() ?? null)
+      .get('/api/settings', () => data.settings?.() ?? null);
+  }
   if (webDist === undefined) {
     app.get('/*', ({ params }) => {
       const path = params['*'] ?? '';

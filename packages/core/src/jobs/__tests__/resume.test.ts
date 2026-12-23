@@ -249,6 +249,51 @@ describe('P-240 resume', () => {
     if (off.isOk()) expect(off.value).toEqual([]);
   });
 
+  it('retries the interrupted running stage after recovering an expired lease', async () => {
+    const first = makeQueue();
+    await first.enqueue({ id: 'interrupted', kind: 'stitch', ctx: {} });
+    const token = (await first.claim('interrupted', 'expired'))._unsafeUnwrap()?.leaseToken;
+    if (token === undefined) return expect(token).toBeDefined();
+    const records: StageRecord[] = [
+      { stage: 'config', status: 'passed', attempts: 1, meta: { preserved: true } },
+      { stage: 'sources', status: 'running', attempts: 1, meta: {} },
+      ...PIPELINE_STAGES.slice(2).map(stage => ({
+        stage,
+        status: 'pending' as const,
+        attempts: 0,
+        meta: {},
+      })),
+    ];
+    expect((await checkpoint(first, 'interrupted', { records }, token)).isOk()).toBe(true);
+
+    const fresh = makeQueue(T2);
+    const swept = (await sweepStale(fresh, { owner: 'recover', now: () => T2 }))._unsafeUnwrap();
+    expect(swept).toMatchObject([{ jobId: 'interrupted', fromStage: 'sources', reason: 'crash' }]);
+    const resumed = (
+      await resume(fresh, 'interrupted', { owner: 'recover', reason: 'crash' })
+    )._unsafeUnwrap();
+    expect(resumed.leaseToken).not.toBe(token);
+    expect(resumed.records[0]).toEqual(records[0]);
+    expect(resumed.records[1]?.status).toBe('pending');
+    const ran: PipelineStage[] = [];
+    const machine = new PipelineStateMachine({
+      handlers: recording(ran),
+      records: resumed.records,
+    });
+    expect((await machine.run())._unsafeUnwrap().outcome).toBe('completed');
+    expect(ran).toEqual(PIPELINE_STAGES.slice(1));
+  });
+
+  it('rejects an incomplete checkpoint before taking a lease', async () => {
+    const queue = makeQueue();
+    await queue.enqueue({ id: 'partial', kind: 'stitch', ctx: {} });
+    await checkpoint(queue, 'partial', {
+      records: [{ stage: 'finalize', status: 'passed', attempts: 1, meta: {} }],
+    });
+    expect((await resume(queue, 'partial', { owner: 'worker' })).isErr()).toBe(true);
+    expect((await queue.get('partial'))._unsafeUnwrap()?.status).toBe('queued');
+  });
+
   it('config mismatch restarts', async () => {
     const queue = makeQueue();
     await queue.enqueue({ id: 'j3', kind: 'stitch', ctx: { repo: '/tmp/c' } });

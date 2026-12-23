@@ -98,7 +98,13 @@ function spawn(
     execFile(
       command,
       [...args],
-      { cwd: options.cwd, env: options.env, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      {
+        cwd: options.cwd,
+        env: options.env,
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 150_000,
+        windowsHide: true,
+      },
       (error, stdout, stderr) => {
         const raw = (error as { code?: unknown } | null)?.code;
         const code = error === null ? 0 : typeof raw === 'number' ? raw : 1;

@@ -40,6 +40,7 @@ function makeFakeDockerClient(): {
 function makeFakeGithub(): GitHubFallbackOptions {
   const run = {
     id: 7,
+    name: 'sandbox:job-7',
     head_sha: SHA,
     head_branch: 'main',
     status: 'completed',

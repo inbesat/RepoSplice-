@@ -105,6 +105,19 @@ def test_invalid_rejected() -> None:
     assert run_validator(broken) == 1
 
 
+def test_invalid_network_inputs_are_rejected_locally() -> None:
+    broken = candidate(
+        {
+            "repo_a_url": "invalid",
+            "repo_b_url": "https://example.com/owner/repo",
+            "repo_a_sha": "a" * 40 + "\n",
+        }
+    )
+    errors = validate_candidate(broken, CORPUS, check_network=True)
+    for field in ("repo_a_url", "repo_b_url", "repo_a_sha"):
+        assert any(field in error for error in errors), errors
+
+
 def test_diversity_check() -> None:
     redundant = candidate(
         {"expected_outcome": "clean", "failure_mode": "import-resolution"}

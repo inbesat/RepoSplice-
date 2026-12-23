@@ -12,7 +12,7 @@
 //   - `validRange` and `satisfies` are used to gate whether a pinned
 //     version from a parent repo is acceptable in the merged range.
 
-import semver, { type SemVer, type RangeOptions } from 'semver';
+import semver, { type Comparator, type SemVer, type RangeOptions } from 'semver';
 import { ok, err, type Result } from 'neverthrow';
 import type { StitchError } from '../result/index.js';
 
@@ -161,13 +161,51 @@ function rangeHasPrerelease(range: string): boolean {
   });
 }
 
+function prereleaseCore(comparator: Comparator): string | null {
+  const version = comparator.semver;
+  return version instanceof semver.SemVer && version.prerelease.length > 0
+    ? `${version.major}.${version.minor}.${version.patch}`
+    : null;
+}
+
+function intersectComparatorSets(
+  left: readonly Comparator[],
+  right: readonly Comparator[],
+  includePrerelease: boolean
+): string[] {
+  const combined = [...left, ...right];
+  const conjunction =
+    combined
+      .map(comparator => comparator.value)
+      .join(' ')
+      .trim() || '*';
+  if (includePrerelease) return [conjunction];
+
+  // Concatenation unions prerelease admission. Separate stable versions from
+  // prerelease cores explicitly admitted by BOTH original comparator sets.
+  const stable = combined.map(comparator => {
+    const core = prereleaseCore(comparator);
+    if (core === null) return comparator.value;
+    if (comparator.operator === '') return null;
+    return `${comparator.operator.startsWith('>') ? '>=' : '<'}${core}`;
+  });
+  const branches = stable.includes(null) ? [] : [stable.join(' ').trim() || '*'];
+  const rightCores = new Set(right.map(prereleaseCore));
+  for (const core of new Set(left.map(prereleaseCore))) {
+    if (core !== null && rightCores.has(core)) {
+      branches.push(`${conjunction} >=${core}-0 <${core}`);
+    }
+  }
+  return branches;
+}
+
 /**
  * How `resolveCollision` derived a resolved range (P-109):
  * - `identical`: both inputs were the same string (fast path).
  * - `subset-a`: `rangeA` is the narrower range (A ⊆ B) — returned as-is.
  * - `subset-b`: `rangeB` is the narrower range (B ⊆ A) — returned as-is.
- * - `conjunction`: overlapping but neither contains the other — the
- *   space-joined `'${rangeA} ${rangeB}'` (semver interprets space as AND).
+ * - `conjunction`: overlapping but neither contains the other — AND each
+ *   comparator set from A with each set from B, preserving OR alternatives.
  */
 export type CollisionBasis = 'identical' | 'subset-a' | 'subset-b' | 'conjunction';
 
@@ -223,8 +261,7 @@ export function toSuggestedResolution(resolution: CollisionResolution): string |
  * 2. `rangeA === rangeB` → return `rangeA` (identical fast path).
  * 3. `intersects(rangeA, rangeB)` false → `disjoint`.
  * 4. `subset(rangeA, rangeB)` → return `rangeA` (A is narrower); else
- *    `subset(rangeB, rangeA)` → return `rangeB`; else `'${rangeA} ${rangeB}'`
- *    (semver interprets space as AND).
+ *    `subset(rangeB, rangeA)` → return `rangeB`; else distribute AND over OR.
  *
  * Prerelease handling per spec: `includePrerelease: true` is passed to
  * every lib call only when either range contains a prerelease (auto-detected
@@ -234,7 +271,7 @@ export function toSuggestedResolution(resolution: CollisionResolution): string |
  * regardless — semver precedence puts prereleases before their release.
  *
  * The returned range is the ORIGINAL input string (subset/identical) or the
- * space-joined conjunction — human-readable for the P-219 panel; callers
+ * distributed conjunction — human-readable for the P-219 panel; callers
  * that need the canonical form pipe it through `validRange`.
  */
 export function resolveCollision(
@@ -245,6 +282,8 @@ export function resolveCollision(
   const includePrerelease =
     options.includePrerelease ?? (rangeHasPrerelease(rangeA) || rangeHasPrerelease(rangeB));
   const opts: RangeOptions = { ...options, includePrerelease };
+  const restrictedPrerelease =
+    !includePrerelease && (rangeHasPrerelease(rangeA) || rangeHasPrerelease(rangeB));
 
   const a = semver.validRange(rangeA, opts);
   const b = semver.validRange(rangeB, opts);
@@ -267,7 +306,9 @@ export function resolveCollision(
 
   let intersectsA: boolean;
   try {
-    intersectsA = semver.intersects(rangeA, rangeB, opts);
+    // The library's interval probe can reject shared prerelease pins; use the
+    // exact comparator-set intersection below when operand admission matters.
+    intersectsA = restrictedPrerelease || semver.intersects(rangeA, rangeB, opts);
   } catch (e) {
     return err({
       code: 'INTERNAL',
@@ -288,8 +329,8 @@ export function resolveCollision(
   let subsetA: boolean;
   let subsetB: boolean;
   try {
-    subsetA = semver.subset(rangeA, rangeB, opts);
-    subsetB = semver.subset(rangeB, rangeA, opts);
+    subsetA = !restrictedPrerelease && semver.subset(rangeA, rangeB, opts);
+    subsetB = !restrictedPrerelease && semver.subset(rangeB, rangeA, opts);
   } catch (e) {
     return err({
       code: 'INTERNAL',
@@ -309,10 +350,38 @@ export function resolveCollision(
     const narrow = rangeB.trim().length === 0 ? '*' : rangeB;
     return ok({ kind: 'resolved', range: narrow, basis: 'subset-b' });
   }
-  // Both sides are non-empty here: whitespace-only sides are the any-range
-  // (`*`), which every valid range is a subset of (subset-b) — so they are
-  // caught above. The space-joined conjunction is the narrowest form left.
-  return ok({ kind: 'resolved', range: `${rangeA} ${rangeB}`, basis: 'conjunction' });
+  // A space only means AND within one comparator set, not across ORs.
+  // Keep the original display form when no OR/hyphen expansion is needed.
+  if (
+    !rangeA.includes('||') &&
+    !rangeB.includes('||') &&
+    !/\s-\s/.test(rangeA + rangeB) &&
+    (includePrerelease || (!rangeHasPrerelease(rangeA) && !rangeHasPrerelease(rangeB)))
+  ) {
+    return ok({ kind: 'resolved', range: `${rangeA} ${rangeB}`, basis: 'conjunction' });
+  }
+  try {
+    const setsA = new semver.Range(rangeA, opts).set;
+    const setsB = new semver.Range(rangeB, opts).set;
+    const branches = setsA
+      .flatMap(left =>
+        setsB.flatMap(right => intersectComparatorSets(left, right, includePrerelease))
+      )
+      .filter(branch => semver.minVersion(branch, opts) !== null);
+    if (branches.length === 0) {
+      return ok({
+        kind: 'disjoint',
+        reason: `no overlap between ${JSON.stringify(rangeA)} and ${JSON.stringify(rangeB)}`,
+      });
+    }
+    const range = branches.join(' || ');
+    return ok({ kind: 'resolved', range, basis: 'conjunction' });
+  } catch (cause) {
+    return err({
+      code: 'INTERNAL',
+      message: `resolveCollision conjunction threw after validation: ${cause instanceof Error ? cause.message : String(cause)}`,
+    });
+  }
 }
 
 /**

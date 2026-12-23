@@ -60,6 +60,8 @@ export interface WorkflowRunEvent {
   status: string;
   /** Null while running; raw string after (never enum-gated). */
   conclusion: string | null;
+  /** Optional GitHub run name, used to correlate workflow_dispatch requests. */
+  runName?: string;
   url: string;
 }
 
@@ -143,6 +145,7 @@ function parseRun(data: unknown, kind: RunKind, op: string): Result<WorkflowRunE
     head_branch?: unknown;
     status?: unknown;
     conclusion?: unknown;
+    name?: unknown;
     html_url?: unknown;
   };
   if (typeof rec.id !== 'number' || !Number.isInteger(rec.id)) {
@@ -159,7 +162,7 @@ function parseRun(data: unknown, kind: RunKind, op: string): Result<WorkflowRunE
   }
   const branch = rec.head_branch;
   const conclusion = rec.conclusion;
-  return ok({
+  const event: WorkflowRunEvent = {
     kind,
     runId: rec.id,
     headSha: rec.head_sha,
@@ -167,7 +170,9 @@ function parseRun(data: unknown, kind: RunKind, op: string): Result<WorkflowRunE
     status: rec.status,
     conclusion: typeof conclusion === 'string' ? conclusion : null,
     url: rec.html_url,
-  });
+  };
+  if (typeof rec.name === 'string') event.runName = rec.name;
+  return ok(event);
 }
 
 /**

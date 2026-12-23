@@ -346,3 +346,30 @@ describe('P-140 loop: tool execution', () => {
     expect(result._unsafeUnwrapErr().code).toBe('ABORTED');
   });
 });
+
+describe('P-138 loop: a provider that cannot be retried', () => {
+  it('reports the reason the provider gave', async () => {
+    const provider: ChatProvider = {
+      ...createFakeProvider([]),
+      // eslint-disable-next-line require-yield
+      async *chat() {
+        throw Object.assign(new Error('Your key was rejected.'), {
+          kind: 'auth',
+          retryable: false,
+          providerName: 'fake',
+        });
+      },
+    };
+    const ran = await runToolLoop(provider, [], [{ role: 'user', content: 'hi' }], {
+      retry: {
+        attempts: 3,
+        retryable: (cause: unknown) =>
+          cause instanceof Error && 'retryable' in cause && cause.retryable === true,
+      },
+    } as unknown as LoopConfig);
+    expect(ran._unsafeUnwrapErr()).toMatchObject({
+      code: 'AI_PROVIDER_ERROR',
+      message: 'Your key was rejected.',
+    });
+  });
+});

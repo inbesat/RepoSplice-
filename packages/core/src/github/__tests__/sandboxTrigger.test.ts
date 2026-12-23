@@ -181,6 +181,23 @@ describe('triggers', () => {
     expect(result.value.url).toBe('https://github.com/o/r/actions/runs/101');
   });
 
+  it('does not correlate an unrelated old run with the same sha', async () => {
+    const client = fakeClient(call => {
+      if (call.kind === 'listRuns') {
+        return fixtureRunList([
+          { ...fixtureRun(101, SHA_A, 'completed', 'success'), name: 'sandbox:other-job' },
+        ]);
+      }
+      return okResponse(fixtureRun(101, SHA_A, 'completed', 'success'));
+    });
+    const result = await monitorSandboxRun(client, 'o', 'r', SHA_A, {
+      jobId: 'job-1',
+      runName: 'sandbox:job-1',
+    });
+    expect(result.isErr()).toBe(true);
+    if (result.isErr()) expect(result.error.code).toBe('GITHUB_API_ERROR');
+  });
+
   it('scopes the run search by branch', async () => {
     const seen: Call[] = [];
     const client = fakeClient(call => {

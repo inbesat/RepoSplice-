@@ -22,6 +22,7 @@
 // below handles output that IS XML — which is what P-173's artifact capture
 // will make reachable when a reporter file is lifted out and can be fed in.
 
+import { stripVTControlCharacters } from 'node:util';
 import { ok, err, type Result } from 'neverthrow';
 import { type StitchError } from '../result/index.js';
 import { imageFor } from './images.js';
@@ -71,7 +72,9 @@ export interface TestResult {
 export interface RunTestsOptions {
   /** The image ref to run. Defaults to {@link imageFor}`(ecosystem)`. */
   image?: string;
-  /** Whether the container may reach the network. Default `true`. */
+  /** Run the staged Node package's declared test script. */
+  nodePackageTest?: boolean;
+  /** Whether the container may reach the network. Default `false`. */
   networkAllowed?: boolean;
   /** Host dir mounted writable at `/buildout` (test artifacts). */
   buildoutDir?: string;
@@ -164,17 +167,54 @@ export function parseJunitXml(
   return { passed, failed, skipped, failures };
 }
 
+const NODE_WORDS: Readonly<Record<string, 'passed' | 'failed' | 'skipped'>> = {
+  pass: 'passed',
+  passed: 'passed',
+  passing: 'passed',
+  fail: 'failed',
+  failed: 'failed',
+  failing: 'failed',
+  skip: 'skipped',
+  skipped: 'skipped',
+  pending: 'skipped',
+};
+
+/**
+ * Counts from the summary lines of bun, Vitest, Jest, Mocha and node:test.
+ *
+ * A combined project runs one suite per workspace, so the counts are added up.
+ */
+function nodeCounts(text: string): Omit<ParsedTestCounts, 'failures'> {
+  const counts = { passed: 0, failed: 0, skipped: 0 };
+  const add = (word: string | undefined, amount: string | undefined): void => {
+    const key = NODE_WORDS[word ?? ''];
+    if (key !== undefined) counts[key] += Number(amount);
+  };
+  for (const line of stripVTControlCharacters(text).split('\n')) {
+    // Vitest `Tests  1 failed | 7 passed (8)`, Jest `Tests: 1 failed, 7 passed, 8 total`.
+    const total = /^\s*Tests:?\s+(\d+ .*)$/.exec(line)?.[1];
+    if (total !== undefined) {
+      for (const [, amount, word] of total.matchAll(/(\d+) ([a-z]+)/g)) add(word, amount);
+      continue;
+    }
+    // bun ` 3 pass`, Mocha `  3 passing (12ms)`.
+    const leading = /^\s*(\d+) (pass|fail|skip|passing|failing|pending)(?:\s+\([^)]*\))?\s*$/.exec(
+      line
+    );
+    if (leading !== null) add(leading[2], leading[1]);
+    // node:test `# pass 3`, or `ℹ pass 3` from its spec reporter.
+    const trailing = /^(?:#|ℹ) (pass|fail|skipped) (\d+)\s*$/.exec(line);
+    if (trailing !== null) add(trailing[1], trailing[2]);
+  }
+  return counts;
+}
+
 /** The per-ecosystem summary-line counts. */
 function parseSummary(ecosystem: Ecosystem, text: string): ParsedTestCounts {
   const failures = parseTextFailures(ecosystem, text);
   switch (ecosystem) {
     case 'node':
-      return {
-        passed: groupNumber(/(\d+)\s+pass\b/i.exec(text), 1),
-        failed: groupNumber(/(\d+)\s+fail\b/i.exec(text), 1),
-        skipped: groupNumber(/(\d+)\s+skip\b/i.exec(text), 1),
-        failures,
-      };
+      return { ...nodeCounts(text), failures };
     case 'python':
       return {
         passed: groupNumber(/(\d+)\s+passed\b/i.exec(text), 1),
@@ -259,10 +299,10 @@ function parseTextFailures(ecosystem: Ecosystem, text: string): TestFailure[] {
  */
 export function parseTestOutput(
   ecosystem: Ecosystem,
-  stdout: readonly string[],
+  lines: readonly string[],
   maxFailures: number = MAX_TEST_FAILURES
 ): ParsedTestCounts {
-  const text = stdout.join('\n');
+  const text = lines.join('\n');
   if (looksLikeJunit(text)) {
     const junit = parseJunitXml(text, maxFailures);
     if (junit !== undefined) {
@@ -297,7 +337,10 @@ export async function runTests(
     });
   }
 
-  const command = TEST_COMMANDS[ecosystem];
+  const command =
+    ecosystem === 'node' && opts.nodePackageTest
+      ? ['bun', 'run', 'test']
+      : TEST_COMMANDS[ecosystem];
   const bindMounts: ContainerSpec['bindMounts'] = [{ host: repoPath, container: WORKSPACE_MOUNT }];
   if (opts.buildoutDir !== undefined && opts.buildoutDir.trim() !== '') {
     bindMounts.push({ host: opts.buildoutDir, container: '/buildout' });
@@ -309,7 +352,7 @@ export async function runTests(
     bindMounts,
     cmd: command,
     ...(opts.env !== undefined ? { env: opts.env } : {}),
-    ...(opts.networkAllowed === false ? { networkDisabled: true } : {}),
+    networkDisabled: !(opts.networkAllowed ?? false),
   };
 
   const runOptions: RunOptions = {
@@ -322,7 +365,12 @@ export async function runTests(
 
   const outcome = ran.value;
   const pass = outcome.exitCode === 0;
-  const parsed = parseTestOutput(ecosystem, outcome.stdout, opts.maxFailures ?? MAX_TEST_FAILURES);
+  const parsed = parseTestOutput(
+    ecosystem,
+    // bun writes its summary to stderr.
+    [...outcome.stdout, ...outcome.stderr],
+    opts.maxFailures ?? MAX_TEST_FAILURES
+  );
 
   return ok({
     pass,

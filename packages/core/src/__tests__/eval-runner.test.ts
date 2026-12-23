@@ -7,15 +7,16 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { err, ok } from 'neverthrow';
 import { EvalRunner, type EvalPorts } from '../eval/runner.js';
 import { evalResultJsonSchema, evalResultSchema } from '../eval/types.js';
 import type { StitchError } from '../result/index.js';
+import type { EvalPair } from '../eval/schema.js';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..', '..', '..');
 
-const PAIR = {
+const PAIR: EvalPair = {
   pair_id: 'mirror-1',
   repo_a_url: 'https://github.com/example/alpha',
   repo_b_url: 'https://github.com/example/beta',
@@ -55,6 +56,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(workDir, { recursive: true, force: true });
 });
 
@@ -65,6 +67,119 @@ async function writeCorpus(pairs: unknown[]): Promise<string> {
 }
 
 describe('eval runner (P-323)', () => {
+  it('passes both corpus pins to clone before extraction', async () => {
+    const clone = vi.fn(ports().clone);
+    const result = await new EvalRunner({ ...ports(), clone }).runPair(PAIR, {
+      outputDir: workDir,
+    });
+    expect(result.status).toBe('succeeded');
+    expect(clone.mock.calls[0]?.[2]).toEqual(expect.objectContaining({ sha: PAIR.repo_a_sha }));
+    expect(clone.mock.calls[1]?.[2]).toEqual(expect.objectContaining({ sha: PAIR.repo_b_sha }));
+  });
+
+  it('holds the slot until an uncooperative timed-out port settles', async () => {
+    const corpus = await writeCorpus([PAIR, PAIR_B]);
+    vi.useFakeTimers();
+    let live = 0;
+    let maximum = 0;
+    let settled = false;
+    const sandbox = vi.fn(ports().sandbox);
+    const run = new EvalRunner({
+      ...ports(),
+      sandbox,
+      agent: async () => {
+        live += 1;
+        maximum = Math.max(maximum, live);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        live -= 1;
+        return ok({ tokens: 0, cost: 0 });
+      },
+    }).run(corpus, { outputDir: workDir, parallel: 1, timeoutMs: 10 });
+    void run.then(() => {
+      settled = true;
+    });
+    // Allow the real corpus read to finish before advancing fake timers.
+    await vi.waitFor(() => expect(live).toBe(1));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(settled).toBe(false);
+    expect(maximum).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    const result = await run;
+    expect(live).toBe(0);
+    expect(maximum).toBe(1);
+    expect(sandbox).not.toHaveBeenCalled();
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.results.map(entry => entry.error_code)).toEqual([
+        'SANDBOX_TIMEOUT',
+        'SANDBOX_TIMEOUT',
+      ]);
+      expect(result.value.results[0]?.duration).toBeGreaterThanOrEqual(100);
+    }
+  });
+
+  it.each(['clone', 'extract', 'agent', 'sandbox'] as const)(
+    'propagates cancellation during %s and never reports success',
+    async stage => {
+      const controller = new AbortController();
+      let received: AbortSignal | undefined;
+      const fake: { -readonly [K in keyof EvalPorts]: EvalPorts[K] } = ports();
+      const cancel = (signal?: AbortSignal): void => {
+        received = signal;
+        controller.abort();
+      };
+      if (stage === 'clone')
+        fake.clone = async (_url, target, options) => {
+          cancel(options?.signal);
+          return ok(target);
+        };
+      if (stage === 'extract')
+        fake.extract = async (repo, _paths, signal) => {
+          cancel(signal);
+          return ok(repo);
+        };
+      if (stage === 'agent')
+        fake.agent = async context => {
+          cancel(context.signal);
+          return ok({ tokens: 0, cost: 0 });
+        };
+      if (stage === 'sandbox')
+        fake.sandbox = async context => {
+          cancel(context.signal);
+          return ok({ buildPass: true });
+        };
+      const result = await new EvalRunner(fake).runPair(PAIR, {
+        outputDir: workDir,
+        signal: controller.signal,
+      });
+      expect(received).toBe(controller.signal);
+      expect(result.status).toBe('failed');
+      expect(result.error_code).toBe('USER_CANCELLED');
+    }
+  );
+
+  it('aborts active work and queued pairs on caller cancellation', async () => {
+    const corpus = await writeCorpus([PAIR, PAIR_B]);
+    const controller = new AbortController();
+    const clone = vi.fn(ports().clone);
+    const sandbox = vi.fn(ports().sandbox);
+    const result = await new EvalRunner({
+      ...ports(),
+      clone,
+      sandbox,
+      agent: async context => {
+        controller.abort();
+        expect(context.signal?.aborted).toBe(true);
+        return ok({ tokens: 0, cost: 0 });
+      },
+    }).run(corpus, { outputDir: workDir, parallel: 1, signal: controller.signal });
+    expect(clone).toHaveBeenCalledTimes(2);
+    expect(sandbox).not.toHaveBeenCalled();
+    expect(result.isOk()).toBe(true);
+    if (result.isOk())
+      expect(result.value.results.every(r => r.error_code === 'USER_CANCELLED')).toBe(true);
+  });
+
   it('a single pair emits the required fields', async () => {
     const corpus = await writeCorpus([PAIR]);
     const runner = new EvalRunner(ports());

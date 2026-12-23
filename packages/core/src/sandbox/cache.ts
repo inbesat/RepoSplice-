@@ -1,10 +1,8 @@
 // P-178 — Sandbox: layer cache.
 //
-// Base images are re-pulled and dependencies re-installed on every run, which is
-// slow and wasteful. This module makes a repeat run for the SAME content skip
-// both: a cache key derived from the ecosystem's manifest + lockfile (+ an opt-in
-// source shortlist) identifies "this exact dependency state", and a successful
-// install records the image tag it produced so the next run can reuse it.
+// Records dependency-state metadata keyed by manifest + lockfile (+ an opt-in
+// source shortlist). Image tags remain reusable, but this store does not restore
+// dependency files and therefore must not skip an install in a fresh workspace.
 //
 // Invalidation is automatic and needs no bookkeeping: the key IS the content, so
 // a changed lockfile or manifest is a different key and therefore a miss. The
@@ -259,7 +257,7 @@ export interface CacheLookup {
 
 /** What `put` records. */
 export interface CacheEntry {
-  /** The image tag the install produced (P-169's resolved ref). */
+  /** The image tag used by the install (not a snapshot of installed dependencies). */
   imageTag?: string;
   /** The install command line, for diagnostics. */
   command?: string;
@@ -595,7 +593,7 @@ function toEntryRecord(row: SQLiteRow): CacheEntryRecord | undefined {
 // Declarative wrappers (the phase's `restoreCache` / `saveCache`)
 // ---------------------------------------------------------------------------
 
-/** Restore the cached image for an ecosystem's current content. */
+/** Look up cached metadata; this does not restore an image, volume, or dependencies. */
 export async function restoreCache(
   cache: SandboxCache,
   ecosystem: Ecosystem,

@@ -39,6 +39,9 @@ import {
   type LicensePromptResult,
 } from './commands/license.js';
 import { deps, type DepsPromptContext } from './commands/deps.js';
+import { createTerminalReview, needsApproval } from './commands/merge-review.js';
+import { merge, type MergeOptions } from './commands/merge.js';
+import { createQueuedMergeDriver } from './commands/merge-job.js';
 import { evalRate, type EvalRateOptions } from './commands/eval_rate.js';
 import { evalBaseline, type EvalBaselineOptions } from './commands/eval_baseline.js';
 import { evalGate, type EvalGateOptions } from './commands/eval_gate.js';
@@ -276,11 +279,60 @@ export function buildCLI(program: Command): Command {
     });
 
   program
+    .command('merge')
+    .description('Compose the two recorded sources and verify the child repository')
+    .option('--out <dir>', 'destination for the verified child repository')
+    .option('--prompt <text>', 'feature for the AI agent to build from the two sources')
+    .option('--dry-run', 'verify the proposed child without publishing it')
+    .option('--jobs <n>', 'parallel sandbox/build jobs', perfArg)
+    .option('--memory <mb>', 'sandbox memory cap in MB', perfArg)
+    .option('--timeout <s>', 'operation time limit in seconds', perfArg)
+    .option('--max-files <n>', 'selection file-count cap', perfArg)
+    .option('--max-size <mb>', 'selection size cap in MB', perfArg)
+    .option('--concurrency <n>', 'dependency processing concurrency', perfArg)
+    .action(async (options: MergeOptions) => {
+      const globals = globalOptionsOf(program);
+      const store = openStore();
+      const write = (line: string): void => void process.stdout.write(`${line}\n`);
+      const interactive = process.stdout.isTTY === true && globals.yes !== true;
+      const unattended = needsApproval({ ...globals, ...options }, interactive);
+      const result = store.isErr()
+        ? err(store.error)
+        : unattended
+          ? err(unattended)
+          : await merge(
+              { ...globals, ...options },
+              {
+                loadSources: () => readSources(store.value.get('sources')),
+                runPipeline: createQueuedMergeDriver({
+                  globals,
+                  store: store.value,
+                  write,
+                  ...(interactive
+                    ? {
+                        reviewLicense: defaultLicensePrompt,
+                        review: createTerminalReview({ write }),
+                      }
+                    : {}),
+                }),
+                write,
+              }
+            );
+      process.exitCode = exitCodeForResult(
+        result.map(() => undefined),
+        line => {
+          process.stderr.write(`${line}\n`);
+        }
+      );
+    });
+
+  program
     .command('serve')
     .description('Start the local HTTP/WS server hosting the REST, WS, and built web UI')
     .option('--host <host>', 'bind address (default 127.0.0.1)')
     .option('--port <port>', 'HTTP port (default 3434)')
     .option('--no-web', 'skip serving the built web UI; keep /health, /api, /ws')
+    .option('--no-resume', 'skip the startup check for interrupted jobs')
     // P-204 perf flags (parse/validate shared with merge in flags.ts).
     .option('--jobs <n>', 'parallel sandbox/build jobs (default: cpu count)', perfArg)
     .option('--memory <mb>', 'sandbox/agent memory cap in MB (default 2048)', perfArg)
@@ -295,6 +347,7 @@ export function buildCLI(program: Command): Command {
           ...(options.host !== undefined ? { host: options.host } : {}),
           ...(options.port !== undefined ? { port: options.port } : {}),
           ...(options.web === false ? { web: false } : {}),
+          ...(options.resume === false ? { resume: false } : {}),
           ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
           ...(options.memory !== undefined ? { memory: options.memory } : {}),
           ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
@@ -574,6 +627,7 @@ interface ServeCommandOptions {
   port?: string;
   /** Commander's `--no-web` sets this to `false`. */
   web?: boolean;
+  resume?: boolean;
   // P-204 perf flags — commander hands strings; `parsePerfFlags` owns the
   // range validation (out-of-range = config error, exit 3).
   jobs?: string;

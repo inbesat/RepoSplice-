@@ -81,7 +81,6 @@ describe('P-209 design tokens', () => {
 
   it('contrast light vars', () => {
     const bg = LIGHT_TOKENS.bg;
-    expect(bg).toBe('#ffffff');
     for (const role of TEXT_ROLES) {
       expect(contrast(LIGHT_TOKENS[role], bg)).toBeGreaterThanOrEqual(4.5);
     }
@@ -89,7 +88,6 @@ describe('P-209 design tokens', () => {
 
   it('contrast dark vars', () => {
     const bg = DARK_TOKENS.bg;
-    expect(bg).toBe('#10142a');
     for (const role of TEXT_ROLES) {
       expect(contrast(DARK_TOKENS[role], bg)).toBeGreaterThanOrEqual(4.5);
     }

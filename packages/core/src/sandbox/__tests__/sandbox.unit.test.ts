@@ -82,8 +82,7 @@ describe('P-180 sandbox unit suite', () => {
     if (resolved.isOk()) expect(resolved.value).toBe(imageFor('node'));
     expect(fake.pulled).toEqual([imageFor('node')]);
 
-    // 3. INSTALL — a miss records the entry, and the SAME content then hits and
-    //    creates no second container at all.
+    // 3. INSTALL — metadata is recorded, but never substitutes for actual deps.
     const cache = new SandboxCache({ db, now: () => '2026-10-16T00:00:00.000Z' });
     const first = await installDeps('node', workspace, { cache }, client);
     expect(first.isOk()).toBe(true);
@@ -91,10 +90,10 @@ describe('P-180 sandbox unit suite', () => {
     const second = await installDeps('node', workspace, { cache }, client);
     expect(second.isOk()).toBe(true);
     if (second.isOk()) {
-      expect(second.value.cached).toBe(true);
-      expect(second.value.installed).toBe(false);
+      expect(second.value.cached).toBe(false);
+      expect(second.value.installed).toBe(true);
     }
-    expect(fake.created).toHaveLength(containersAfterInstall);
+    expect(fake.created).toHaveLength(containersAfterInstall + 1);
 
     // 4. BUILD — a passing build is `ok(pass: true)`.
     fake.script({ exitCode: 0, stdout: ['bundled 3 modules'] });
@@ -220,6 +219,7 @@ describe('P-180 sandbox unit suite', () => {
         status: 'completed',
         conclusion: 'success',
         html_url: 'https://example.test/run/42',
+        name: 'sandbox:job-1',
       },
     ];
     const viaGitHub = await runViaGitHubActions('node', workspace, 'build', {

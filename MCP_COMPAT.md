@@ -23,7 +23,7 @@ below so the pass can be completed wherever the hosts are available.
 |---|---|
 | Protocol version | `2024-11-05` |
 | Server identity | `repo-stitcher` |
-| Transports | stdio (LSP `Content-Length` framing) **and** HTTP (Elysia) |
+| Transports | stdio (one JSON message per line; `Content-Length` frames are still read) **and** HTTP (Elysia) |
 | HTTP endpoint | `POST /mcp`, `GET /mcp/health` → `{"status":"ok"}`; default port `3435` (`--port`, `MCP_PORT`) |
 | Host binding | `127.0.0.1` unless a hostname is given |
 | Tools registered | 10 |
@@ -66,8 +66,8 @@ Procedure per host (repeat for all ten tools, and for a merge with a
 `progress_token`):
 
 1. register the server with the host:
-   - Claude Code: `claude mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server`
-   - OpenCode: `opencode mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server --http`
+   - Claude Code: `claude mcp add repo-stitcher -- bun packages/mcp/src/index.ts`
+   - OpenCode: `opencode mcp add repo-stitcher -- bun packages/mcp/src/index.ts --http`
    - Cursor: add `packages/mcp/src/index.ts` as a stdio MCP server in settings
 2. confirm the server appears and `tools/list` shows 10 tools;
 3. call `stitch_select_files` on a local repository and check the returned tree;
@@ -99,7 +99,7 @@ listed as risks to confirm, not as findings:
    `initialize` answers any requested version with the server's own
    (`2024-11-05`) rather than refusing, so a version mismatch degrades instead of
    failing the handshake.
-5. **Launch command.** `bun run --filter @repo-stitcher/mcp server` is the
+5. **Launch command.** `bun packages/mcp/src/index.ts` is the
    documented entry point; a host that resolves the server package itself should
    point at `packages/mcp/src/index.ts`. Package publishing stays P-064/P-062.
 

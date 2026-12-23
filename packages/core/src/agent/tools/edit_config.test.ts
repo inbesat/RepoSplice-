@@ -273,6 +273,72 @@ describe('P-152 edit_config', () => {
     expect(getUndoEntry('tsconfig.json')).toBeDefined();
   });
 
+  it('isolates undo by stage facade even when contexts share cwd and relative paths', async () => {
+    const projectA = makeCtx({ 'package.json': '{"name":"project-a"}\n' });
+    const projectB = makeCtx({ 'package.json': '{"name":"project-b"}\n' });
+    const edit = { path: 'C/package.json', op: 'set', key: 'private', value: true } as const;
+    expect((await applyConfigEdit(edit.path, edit, projectA.ctx)).isOk()).toBe(true);
+    expect((await applyConfigEdit(edit.path, edit, projectB.ctx)).isOk()).toBe(true);
+    expect(getUndoEntry('package.json', projectA.ctx)?.before).toBe('{"name":"project-a"}\n');
+    expect(getUndoEntry('package.json', projectB.ctx)?.before).toBe('{"name":"project-b"}\n');
+    expect(listUndoEntries(projectA.ctx)).toHaveLength(1);
+    const afterB = projectB.files['package.json'];
+
+    // Tool loops may create a fresh context wrapper around the same bound facade.
+    expect((await revertConfigEdit(edit.path, { ...projectA.ctx })).isOk()).toBe(true);
+    expect(projectA.files['package.json']).toBe('{"name":"project-a"}\n');
+    expect(projectB.files['package.json']).toBe(afterB);
+    expect((await revertConfigEdit(edit.path, projectB.ctx)).isOk()).toBe(true);
+    expect(projectB.files['package.json']).toBe('{"name":"project-b"}\n');
+  });
+
+  it('refuses undo from a stage that did not record the edit', async () => {
+    const projectA = makeCtx({ 'package.json': '{"name":"project-a"}\n' });
+    const projectB = makeCtx({ 'package.json': '{"name":"project-b"}\n' });
+    const edit = { path: 'C/package.json', op: 'set', key: 'private', value: true } as const;
+    const result = await applyConfigEdit(edit.path, edit, projectA.ctx);
+    expect(getUndoEntry('package.json', projectB.ctx)).toBeUndefined();
+    expect(listUndoEntries(projectB.ctx)).toEqual([]);
+    projectB.files['package.json'] = result._unsafeUnwrap().after;
+
+    expect((await revertConfigEdit(edit.path, projectB.ctx)).isErr()).toBe(true);
+    expect(projectB.writes).toEqual([]);
+    expect((await revertConfigEdit(edit.path, projectA.ctx)).isOk()).toBe(true);
+  });
+
+  it('refuses to overwrite a later external change and retains undo for a retry', async () => {
+    const { ctx, files, writes } = makeCtx({ 'package.json': '{"name":"project-a"}\n' });
+    const edit = { path: 'C/package.json', op: 'set', key: 'private', value: true } as const;
+    const result = await applyConfigEdit(edit.path, edit, ctx);
+    const after = result._unsafeUnwrap().after;
+    files['package.json'] = '{"name":"externally-updated"}\n';
+    const writeCount = writes.length;
+
+    const reverted = await revertConfigEdit(edit.path, ctx);
+    expect(reverted.isErr()).toBe(true);
+    expect(stitchErrorMessage(reverted._unsafeUnwrapErr())).toContain('changed');
+    expect(files['package.json']).toBe('{"name":"externally-updated"}\n');
+    expect(writes).toHaveLength(writeCount);
+
+    files['package.json'] = after;
+    expect((await revertConfigEdit(edit.path, ctx)).isOk()).toBe(true);
+    expect(files['package.json']).toBe('{"name":"project-a"}\n');
+  });
+
+  it('does not recreate a config deleted after the edit', async () => {
+    const { ctx, files, writes } = makeCtx({ 'package.json': '{}\n' });
+    const edit = { path: 'C/package.json', op: 'set', key: 'private', value: true } as const;
+    expect((await applyConfigEdit(edit.path, edit, ctx)).isOk()).toBe(true);
+    delete files['package.json'];
+    const writeCount = writes.length;
+
+    const reverted = await revertConfigEdit(edit.path, ctx);
+    expect(reverted.isErr()).toBe(true);
+    expect(reverted._unsafeUnwrapErr().code).toBe('FILE_NOT_FOUND');
+    expect(files['package.json']).toBeUndefined();
+    expect(writes).toHaveLength(writeCount);
+  });
+
   it('records undo', async () => {
     const { ctx, files } = makeCtx({ 'tsconfig.json': TSCONFIG_JSONC });
     await applyConfigEdit(
@@ -321,6 +387,36 @@ describe('P-152 edit_config', () => {
     // The tool is auto and registered.
     expect(editConfigTool.autonomy).toBe('auto');
     expect(listAgentTools().map(t => t.name)).toContain('edit_config');
+  });
+
+  it('validates tool arguments before forwarding a config edit', async () => {
+    const { ctx, files, writes } = makeCtx({ 'package.json': '{}\n' });
+    const rejected = await editConfigTool.execute({ path: 'C/package.json', op: 'unknown' }, ctx);
+    expect(rejected.isErr()).toBe(true);
+    expect(rejected._unsafeUnwrapErr().code).toBe('TOOL_ARGS_VALIDATION');
+    expect(writes).toEqual([]);
+
+    const accepted = await editConfigTool.execute(
+      {
+        path: 'C/package.json',
+        op: 'set',
+        key: 'private',
+        value: true,
+      },
+      ctx
+    );
+    expect(accepted.isOk()).toBe(true);
+    expect(JSON.parse(files['package.json'] ?? '')).toEqual({ private: true });
+    const removed = await editConfigTool.execute(
+      {
+        path: 'C/package.json',
+        op: 'remove',
+        key: 'private',
+      },
+      ctx
+    );
+    expect(removed.isOk()).toBe(true);
+    expect(JSON.parse(files['package.json'] ?? '')).toEqual({});
   });
 });
 

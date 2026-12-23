@@ -22,6 +22,7 @@
 
 import { ok, err, type Result } from 'neverthrow';
 import { stat } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
 import { type StitchError } from '../result/index.js';
 import { dbAll, dbRun, type DbLike, type SQLiteValue } from '../store/schema.js';
 import {
@@ -85,9 +86,12 @@ export interface CaptureClient {
   copyFrom(
     containerOrId: string,
     containerPath: string,
-    hostDir: string
+    hostDir: string,
+    options?: { maxBytes?: number; runId?: string }
   ): Promise<Result<string, StitchError>>;
 }
+
+const MAX_RAW_LOG_LINE_BYTES = 16 * 1024;
 
 /** Options for {@link CaptureManager}. */
 export interface CaptureOptions {
@@ -325,6 +329,11 @@ export class CaptureManager {
   ): Promise<Result<void, StitchError>> {
     const followed = await client.followLogs(containerId);
     if (followed.isErr()) return err(followed.error);
+    const stream = followed.value;
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
+    let streamError: unknown;
+    let lineLimitExceeded = false;
     await new Promise<void>(resolve => {
       let settled = false;
       const finish = (): void => {
@@ -332,18 +341,57 @@ export class CaptureManager {
         settled = true;
         resolve();
       };
-      followed.value.on('data', (chunk: unknown) => {
+      stream.on('data', (chunk: unknown) => {
         const text =
-          typeof chunk === 'string' ? chunk : Buffer.from(chunk as Buffer).toString('utf8');
-        for (const line of text.split('\n')) if (line !== '') this.append(runId, line);
+          typeof chunk === 'string' ? chunk : decoder.write(Buffer.from(chunk as Buffer));
+        pending += text;
+        let newline: number;
+        while ((newline = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, newline).replace(/\r$/, '');
+          pending = pending.slice(newline + 1);
+          if (line !== '') this.append(runId, line);
+        }
+        if (Buffer.byteLength(pending, 'utf8') > MAX_RAW_LOG_LINE_BYTES) {
+          lineLimitExceeded = true;
+          streamError = new Error('raw log record exceeded the capture line limit');
+          (stream as NodeJS.ReadableStream & { destroy?: (error?: Error) => void }).destroy?.(
+            streamError as Error
+          );
+          finish();
+        }
       });
-      followed.value.on('error', finish);
-      followed.value.on('end', finish);
+      stream.on('error', (cause: unknown) => {
+        streamError = cause;
+        finish();
+      });
+      stream.on('end', () => {
+        pending += decoder.end();
+        if (pending !== '') this.append(runId, pending.replace(/\r$/, ''));
+        finish();
+      });
       // A stream that already ended before we attached never fires 'end'.
-      if (typeof (followed.value as { readableEnded?: boolean }).readableEnded === 'boolean') {
-        if ((followed.value as { readableEnded?: boolean }).readableEnded === true) finish();
+      if (typeof (stream as { readableEnded?: boolean }).readableEnded === 'boolean') {
+        if ((stream as { readableEnded?: boolean }).readableEnded === true) finish();
       }
     });
+    if (streamError !== undefined) {
+      if (lineLimitExceeded) {
+        return err({
+          code: 'SANDBOX_LOG_LIMIT',
+          runId,
+          dropped: 1,
+          retained: this.logs(runId).length,
+          message: `run ${runId} produced a raw log record over ${MAX_RAW_LOG_LINE_BYTES} bytes`,
+        });
+      }
+      if (pending !== '' && Buffer.byteLength(pending, 'utf8') <= MAX_RAW_LOG_LINE_BYTES) {
+        this.append(runId, pending);
+      }
+      return err({
+        code: 'DOCKER_ERROR',
+        message: `raw log stream failed: ${detailOf(streamError)}`,
+      });
+    }
     return ok(undefined);
   }
 
@@ -384,7 +432,8 @@ export class CaptureManager {
       const copied = await client.copyFrom(
         containerId,
         containerPath,
-        runDirFor(hostDir, safeRun.value)
+        runDirFor(hostDir, safeRun.value),
+        { maxBytes: Math.max(0, this.#maxArtifactBytes - bytes), runId: safeRun.value }
       );
       if (copied.isErr()) return err(copied.error);
 
@@ -398,6 +447,9 @@ export class CaptureManager {
       const size = await fileSize(copied.value);
       bytes += size;
       if (bytes > this.#maxArtifactBytes) {
+        await import('node:fs/promises').then(({ unlink }) =>
+          unlink(copied.value).catch(() => undefined)
+        );
         return err({
           code: 'SANDBOX_ARTIFACT_LIMIT',
           runId: safeRun.value,

@@ -1,12 +1,9 @@
-// P-215 — the store contract tests: one per slice/action family plus the
-// derived selectors, using the spec's mandated names. Slices under test:
-// sources+selection (selection.ts), run (run.ts), flow (via the downstream
-// prune), and selectors (selectors.ts).
+// P-215: the sources and run slices, and the gates derived from them.
 
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { SourceRecord } from '../api/repos.js';
-import { useFlowStore } from './flow.js';
-import { useRunStore } from './run.js';
+import type { ActivityEvent, MergeState } from '@repo-stitcher/shared';
+import { applyEvent, IDLE_RUN, MAX_ACTIVITY, useRunStore } from './run.js';
 import { hasResolvedSource, useSourcesStore } from './selection.js';
 import {
   canProceedSelection,
@@ -23,7 +20,6 @@ describe('store', () => {
   beforeEach(() => {
     useSourcesStore.getState().reset();
     useRunStore.getState().reset();
-    useFlowStore.getState().reset();
   });
 
   it('sources slice', () => {
@@ -56,20 +52,43 @@ describe('store', () => {
   });
 
   it('run status', () => {
-    expect(useRunStore.getState().status).toBe('idle');
-    expect(useRunStore.getState().currentStep).toBeUndefined();
+    const { apply, setRun, setError } = useRunStore.getState();
+    const run = (): MergeState => useRunStore.getState().run;
+    expect(run().phase).toBe('idle');
+    expect(useRunStore.getState().loaded).toBe(false);
 
-    useRunStore.getState().setRunStatus('running', 'compose');
-    expect(useRunStore.getState().status).toBe('running');
-    expect(useRunStore.getState().currentStep).toBe('compose');
+    apply({ type: 'phase', phase: 'running' });
+    apply({ type: 'progress', step: 'agent', status: 'running' });
+    apply({ type: 'progress', step: 'agent', status: 'passed' });
+    expect(run()).toMatchObject({ phase: 'running', stages: { agent: 'passed' } });
 
-    useRunStore.getState().setRunStatus('succeeded'); // step omitted — stays
-    expect(useRunStore.getState().status).toBe('succeeded');
-    expect(useRunStore.getState().currentStep).toBe('compose');
+    setError('connection refused');
+    expect(run().phase).toBe('running');
+    setRun({ ...IDLE_RUN, phase: 'review' });
+    expect(useRunStore.getState()).toMatchObject({ loaded: true, error: undefined });
+    expect(run().phase).toBe('review');
+  });
 
-    useRunStore.getState().reset();
-    expect(useRunStore.getState().status).toBe('idle');
-    expect(useRunStore.getState().currentStep).toBeUndefined();
+  it('a settled tool call replaces its first report', () => {
+    const call = (status: 'running' | 'done'): ActivityEvent => ({
+      type: 'tool',
+      id: 't1',
+      toolName: 'read_file',
+      args: { path: 'a.ts' },
+      status,
+    });
+    const once = applyEvent(applyEvent(IDLE_RUN, call('running')), call('done'));
+    expect(once.activity).toEqual([call('done')]);
+    expect(applyEvent(once, call('done'))).toEqual(once);
+  });
+
+  it('keeps only the newest activity', () => {
+    let run = IDLE_RUN;
+    for (let index = 0; index < MAX_ACTIVITY + 5; index += 1) {
+      run = applyEvent(run, { type: 'note', id: `n${index}`, text: `${index}` });
+    }
+    expect(run.activity).toHaveLength(MAX_ACTIVITY);
+    expect(run.activity[0]?.id).toBe('n5');
   });
 
   it('selectors can proceed', () => {
@@ -90,8 +109,12 @@ describe('store', () => {
     expect(canProceedSelection(seeded)).toBe(true);
     expect(canStartMerge(seeded, useRunStore.getState())).toBe(true);
 
-    useRunStore.getState().setRunStatus('running');
-    expect(canStartMerge(seeded, useRunStore.getState())).toBe(false);
+    for (const phase of ['running', 'review', 'revising', 'publishing'] as const) {
+      useRunStore.getState().setRun({ ...IDLE_RUN, phase });
+      expect(canStartMerge(seeded, useRunStore.getState())).toBe(false);
+    }
+    useRunStore.getState().setRun({ ...IDLE_RUN, phase: 'failed' });
+    expect(canStartMerge(seeded, useRunStore.getState())).toBe(true);
 
     expect(fileCount('A')(seeded)).toBe(1);
     expect(fileCount('B')(seeded)).toBe(1);
@@ -109,21 +132,11 @@ describe('store', () => {
   it('reset', () => {
     useSourcesStore.getState().addSource('A', READY_A);
     useSourcesStore.getState().setSelection('A', ['a.ts']);
-    useFlowStore.getState().complete('sources');
-    useFlowStore.getState().complete('select');
-    useRunStore.getState().setRunStatus('failed');
+    useRunStore.getState().setRun({ ...IDLE_RUN, phase: 'failed' });
 
     useSourcesStore.getState().reset();
-    expect(useSourcesStore.getState().sourcesA).toEqual([]);
-    expect(useSourcesStore.getState().selectionA).toEqual([]);
-
+    expect(useSourcesStore.getState()).toMatchObject({ sourcesA: [], selectionA: [] });
     useRunStore.getState().reset();
-    expect(useRunStore.getState().status).toBe('idle');
-
-    // Source changes clear downstream state: the visited set is pruned to Sources.
-    useFlowStore.getState().complete('sources');
-    useFlowStore.getState().complete('select');
-    useSourcesStore.getState().addSource('B', READY_B);
-    expect(useFlowStore.getState().visited).toEqual(['sources']);
+    expect(useRunStore.getState()).toMatchObject({ run: IDLE_RUN, loaded: false });
   });
 });

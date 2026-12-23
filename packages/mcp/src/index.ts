@@ -20,6 +20,7 @@ import { loadCoreToolPorts, registerCoreTools } from './tools/core-tools.js';
 import { loadSelectFilesPorts, registerSelectFilesTool } from './tools/select-files.js';
 import { registerJobStatusTools } from './tools/job-status.js';
 import { loadMergePorts, registerMergeTool } from './tools/merge.js';
+import type { ProgressNotification } from './progress.js';
 import { loadCheckLicensePorts, registerCheckLicenseTool } from './tools/check-license.js';
 
 export * from './config.js';
@@ -102,6 +103,8 @@ export async function startMcpServer(
       });
     }
   }
+  // HTTP replies one to one, so only stdio can carry unprompted progress.
+  let notify: (notification: ProgressNotification) => void = () => undefined;
   if (registry.names().length === 0) {
     const ports = await loadCoreToolPorts();
     if (ports.isErr()) return err(ports.error);
@@ -111,7 +114,7 @@ export async function startMcpServer(
     if (selectPorts.isErr()) return err(selectPorts.error);
     const selectRegistered = registerSelectFilesTool(registry, selectPorts.value);
     if (selectRegistered.isErr()) return err(selectRegistered.error);
-    const mergePorts = await loadMergePorts();
+    const mergePorts = await loadMergePorts(undefined, notification => notify(notification));
     const mergeRegistered = registerMergeTool(registry, mergePorts);
     if (mergeRegistered.isErr()) return err(mergeRegistered.error);
     const jobRegistered = registerJobStatusTools(registry, mergePorts);
@@ -142,6 +145,7 @@ export async function startMcpServer(
     return ok({ server, transport, tools: registry.names() });
   }
   const transport = createStdioTransport({ handler });
+  notify = notification => transport.send(notification);
   await transport.start();
   return ok({ server, transport, tools: registry.names() });
 }
@@ -174,4 +178,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     );
   }
   return 0;
+}
+
+// This file is also the package barrel, so it starts a server only as the entry.
+if (import.meta.main) {
+  process.exitCode = await main();
 }

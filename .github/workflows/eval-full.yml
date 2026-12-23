@@ -19,11 +19,11 @@ jobs:
         run: bun install --frozen-lockfile
       - name: run the full corpus
         run: >-
-          bun run --cwd packages/cli eval run eval/corpus
+          bun packages/cli/src/index.ts eval run eval/corpus
           --output-dir eval/results/full-${{ github.run_id }}
       - name: score the baseline
         run: >-
-          bun run --cwd packages/cli eval baseline
+          bun packages/cli/src/index.ts eval baseline
           --result-dir eval/results/full-${{ github.run_id }}
           --corpus eval/corpus
           --out eval/results/baseline-${{ github.run_id }}.json

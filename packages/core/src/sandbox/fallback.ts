@@ -102,6 +102,12 @@ export interface GitHubFallbackOptions {
   fetchLogs?: (jobId: string) => Promise<Result<string, StitchError>>;
 }
 
+const RUN_POLL_INTERVAL_MS = 1_000;
+
+function wait(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 /** The canonical install command per ecosystem (mirrors P-170's defaults). */
 const DEFAULT_INSTALL: Readonly<Record<Ecosystem, string>> = {
   node: 'bun install',
@@ -222,15 +228,49 @@ export async function runViaGitHubActions(
     jobId: opts.jobId,
     dispatch: 'workflow',
     workflow: opts.workflowFile ?? DEFAULT_WORKFLOW_FILE,
+    inputs: { run_name: `sandbox:${opts.jobId}` },
   });
   if (dispatched.isErr()) return err(dispatched.error);
 
   const startedAt = Date.now();
-  const verdict = await monitorSandboxRun(opts.client, opts.owner, opts.repo, opts.sha, {
-    jobId: opts.jobId,
-    ...(opts.branch !== undefined ? { branch: opts.branch } : {}),
-  });
-  if (verdict.isErr()) return err(verdict.error);
+  const deadline = startedAt + Math.max(0, opts.timeoutMs ?? 0);
+  const runName = `sandbox:${opts.jobId}`;
+  const poll = () =>
+    monitorSandboxRun(opts.client, opts.owner, opts.repo, opts.sha, {
+      jobId: opts.jobId,
+      runName,
+      ...(opts.branch !== undefined ? { branch: opts.branch } : {}),
+    });
+  let verdict = await poll();
+  while (
+    (verdict.isErr() &&
+      verdict.error.code === 'GITHUB_API_ERROR' &&
+      verdict.error.status === 0 &&
+      verdict.error.message.includes('no workflow run found for sha') &&
+      verdict.error.message.includes('requested job')) ||
+    (verdict.isOk() && !verdict.value.completed)
+  ) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await wait(Math.min(RUN_POLL_INTERVAL_MS, remaining));
+    verdict = await poll();
+  }
+  if (verdict.isErr()) {
+    if (
+      verdict.error.code === 'GITHUB_API_ERROR' &&
+      verdict.error.status === 0 &&
+      verdict.error.message.includes('no workflow run found for sha') &&
+      verdict.error.message.includes('requested job') &&
+      Date.now() >= deadline
+    ) {
+      return err({
+        code: 'SANDBOX_TIMEOUT',
+        timeoutMs: opts.timeoutMs ?? 0,
+        message: `GitHub Actions run for job ${opts.jobId} did not appear within the poll budget`,
+      });
+    }
+    return err(verdict.error);
+  }
   const durationMs = Date.now() - startedAt;
 
   // An unfinished run is not a verdict: never fabricate pass/fail for it.

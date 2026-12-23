@@ -1,214 +1,224 @@
-// P-220 — the license compliance panel (web face of `stitch license`).
-// Loads the P-128 report, renders the verdict banner + package table +
-// GPL/dual/unknown sections, and POSTs unknown-license decisions
-// (POST /api/licenses/decide, P-127). Emits the license outcome to
-// useLicensesStore so ReviewPage's approve gate reflects it: approve
-// requires no hard matrix denies outstanding and no pending unknowns
-// (spec step 5). Unloaded reports do NOT block (ADR-104 rule).
+// P-220: the licence check. A denied licence can never be allowed from here; an
+// unrecognised one needs a person to read it and decide.
 
 import { useEffect, useState } from 'react';
 import type { JSX } from 'react';
-
 import {
-  fetchLicenseReport,
   decideUnknown,
+  fetchLicenseReport,
   type LicenseReportData,
   type LicenseVerdict,
+  type UnknownLicense,
   type UnknownVerdict,
 } from '../api/licenses.js';
+import { messageOf, useRemote } from '../hooks/useRemote.js';
 import { useLicensesStore } from '../store/licenses.js';
-import { LicenseUnknownRow, licenseIdOf } from './LicenseUnknownRow.js';
+import { Notice, plural } from './kit.js';
 
-const VERDICT_CLASS: Record<LicenseVerdict, string> = {
-  allow: 'text-success',
-  review: 'text-warning',
-  deny: 'text-danger',
+/** Package plus version: the id the decide endpoint expects. */
+export function licenseIdOf(entry: Pick<UnknownLicense, 'package' | 'version'>): string {
+  return `${entry.package}@${entry.version}`;
+}
+
+export function licenseBlockers(report: LicenseReportData): string[] {
+  return [
+    ...report.rows
+      .filter(row => row.decision === 'deny')
+      .map(row => `${row.package} uses ${row.normalized}, which is not allowed`),
+    ...report.unknown
+      .filter(entry => entry.decision === 'pending')
+      .map(entry => `decide on the unrecognised licence of ${entry.package}`),
+  ];
+}
+
+const DECISION: Readonly<Record<LicenseVerdict, { label: string; tone: string }>> = {
+  allow: { label: 'Allowed', tone: 'text-success' },
+  review: { label: 'Needs a look', tone: 'text-warning' },
+  deny: { label: 'Not allowed', tone: 'text-danger' },
 };
 
+export function LicenseView({
+  report,
+  onDecide,
+}: {
+  readonly report: LicenseReportData;
+  /** Omitted for a finished run, which is read-only. */
+  readonly onDecide?: (licenseId: string, verdict: UnknownVerdict) => Promise<void>;
+}): JSX.Element {
+  const { summary } = report;
+  return (
+    <div className="space-y-5">
+      <p data-testid="license-verdict">
+        <strong className={DECISION[report.verdict].tone}>{DECISION[report.verdict].label}.</strong>{' '}
+        {plural(summary.total, 'package')} checked: {summary.allow} allowed, {summary.review} to
+        look at, {summary.deny} not allowed.
+      </p>
+
+      {report.unknown.length > 0 && (
+        <div>
+          <h2 className="mb-1 font-semibold">Licences RepoSplice does not recognise</h2>
+          <ul className="divide-border divide-y">
+            {report.unknown.map(entry => {
+              const id = licenseIdOf(entry);
+              return (
+                <li
+                  key={id}
+                  data-testid={`unknown-${id}`}
+                  data-decision={entry.decision}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="path">{id}</span>
+                    <span className="hint block">
+                      Declared as {entry.rawLicense === '' ? 'nothing' : `“${entry.rawLicense}”`}
+                      {entry.path === undefined ? '' : ` in ${entry.path}`}
+                    </span>
+                  </span>
+                  {entry.decision !== 'pending' ? (
+                    <span className={entry.decision === 'allow' ? 'text-success' : 'text-danger'}>
+                      {entry.decision === 'allow' ? 'You allowed this' : 'You denied this'}
+                    </span>
+                  ) : onDecide === undefined ? (
+                    <span className="text-warning">Never decided</span>
+                  ) : (
+                    <span className="flex gap-2">
+                      <button
+                        type="button"
+                        className="btn"
+                        aria-label={`Allow ${id}`}
+                        onClick={() => void onDecide(id, 'allow')}
+                      >
+                        Allow
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        aria-label={`Deny ${id}`}
+                        onClick={() => void onDecide(id, 'deny')}
+                      >
+                        Deny
+                      </button>
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {report.rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="data-table min-w-[34rem]">
+            <caption className="sr-only">Licence of each package</caption>
+            <thead>
+              <tr>
+                <th scope="col">Package</th>
+                <th scope="col">Licence</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Decision</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.rows.map(row => (
+                <tr
+                  key={`${row.package}-${row.version}`}
+                  data-testid={`license-${row.package}`}
+                  data-decision={row.decision}
+                >
+                  <td className="path">
+                    {row.package} {row.version}
+                  </td>
+                  <td>
+                    {row.normalized}
+                    {row.declared !== row.normalized && (
+                      <span className="text-muted"> (declared {row.declared})</span>
+                    )}
+                  </td>
+                  <td className="text-muted">{row.category.replaceAll('-', ' ')}</td>
+                  <td className={DECISION[row.decision].tone}>
+                    {DECISION[row.decision].label}
+                    {row.reason !== undefined &&
+                      row.decision !== 'allow' &&
+                      !report.gplWarnings.some(warning => warning.package === row.package) && (
+                        <span className="text-muted block">{row.reason}</span>
+                      )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {report.gplWarnings.length > 0 && (
+        <div>
+          <h2 className="mb-1 font-semibold">Copyleft licences</h2>
+          <ul className="space-y-1">
+            {report.gplWarnings.map(warning => (
+              <li
+                key={`${warning.package}-${warning.license}`}
+                data-testid={`gpl-${warning.package}`}
+              >
+                <span className="path">{warning.package}</span> uses {warning.license}. Its terms
+                can reach the whole combined project, so RepoSplice stops here.
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {report.dualLicenses.length > 0 && (
+        <div>
+          <h2 className="mb-1 font-semibold">Packages with a choice of licence</h2>
+          <ul className="space-y-1">
+            {report.dualLicenses.map(dual => (
+              <li key={dual.expression}>
+                {dual.expression}: {dual.recommended} is used
+                {dual.alternatives.length > 0
+                  ? `, instead of ${dual.alternatives.join(' or ')}`
+                  : ''}
+                .
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function LicensePanel(): JSX.Element {
-  const setLicensesOutcome = useLicensesStore(s => s.setLicensesOutcome);
-  const [report, setReport] = useState<LicenseReportData | null>(null);
-  const [error, setError] = useState('');
-  const [decided, setDecided] = useState<ReadonlyMap<string, UnknownVerdict>>(new Map());
-  const [rowError, setRowError] = useState('');
+  const setLicensesOutcome = useLicensesStore(state => state.setLicensesOutcome);
+  const [remote, reload] = useRemote(fetchLicenseReport);
+  const [failure, setFailure] = useState('');
+  const report = remote.status === 'ready' ? remote.data : undefined;
 
   useEffect(() => {
-    let cancelled = false;
-    fetchLicenseReport()
-      .then(r => {
-        if (cancelled) return;
-        setReport(r);
-        emit(r, new Map());
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const emit = (r: LicenseReportData, done: ReadonlyMap<string, UnknownVerdict>): void => {
-    const denies = r.rows.filter(row => row.decision === 'deny');
-    const pending = r.unknown.filter(u => u.decision === 'pending' && !done.has(licenseIdOf(u)));
-    const blockers = [
-      ...denies.map(d => `hard matrix deny: ${d.package} — ${d.normalized} cannot be allowed`),
-      ...pending.map(u => `unknown license ${licenseIdOf(u)} (${u.rawLicense}) needs a decision`),
-    ];
+    if (report === undefined) return;
+    const blockers = report === null ? [] : licenseBlockers(report);
     setLicensesOutcome({ clear: blockers.length === 0, blockers });
+  }, [report, setLicensesOutcome]);
+
+  const decide = async (licenseId: string, verdict: UnknownVerdict): Promise<void> => {
+    setFailure('');
+    try {
+      await decideUnknown(licenseId, verdict);
+      reload();
+    } catch (cause) {
+      setFailure(messageOf(cause));
+    }
   };
-
-  const decide = (licenseId: string, verdict: UnknownVerdict): void => {
-    setRowError('');
-    void decideUnknown(licenseId, verdict)
-      .then(() => {
-        const next = new Map(decided);
-        next.set(licenseId, verdict);
-        setDecided(next);
-        if (report !== null) emit(report, next);
-      })
-      .catch((err: unknown) => {
-        setRowError(err instanceof Error ? err.message : String(err));
-      });
-  };
-
-  if (error !== '') {
-    return (
-      <section aria-label="license compliance">
-        <h2 className="text-title font-semibold">Licenses</h2>
-        <p role="alert" className="text-body text-danger">
-          ✘ {error}
-        </p>
-      </section>
-    );
-  }
-  if (report === null) {
-    return (
-      <section aria-label="license compliance">
-        <h2 className="text-title font-semibold">Licenses</h2>
-        <p className="text-muted">Loading license report…</p>
-      </section>
-    );
-  }
-
-  const denyRows = report.rows.filter(row => row.decision === 'deny');
-  const pendingUnknowns = report.unknown.filter(
-    u => u.decision === 'pending' && !decided.has(licenseIdOf(u))
-  );
 
   return (
-    <section aria-label="license compliance">
-      <h2 className="text-title font-semibold">Licenses</h2>
-      <p
-        data-testid="license-verdict"
-        className={`text-body font-semibold ${VERDICT_CLASS[report.verdict]}`}
-      >
-        Verdict: {report.verdict}
-        {report.blocking ? ' (blocking)' : ''}
-      </p>
-      <p data-testid="license-counts" className="text-body text-muted">
-        {report.summary.total} packages · {report.summary.allow} allow · {report.summary.review}{' '}
-        review · {report.summary.deny} deny · {report.summary.unknown} unknown ·{' '}
-        {report.summary.gplWarnings} GPL warnings
-      </p>
-
-      {denyRows.length > 0 ? (
-        <p role="alert" className="text-body text-warning">
-          Blocked: {denyRows.length} hard deny row(s) cannot be allowed — approve stays gated.
-        </p>
-      ) : null}
-      {pendingUnknowns.length > 0 ? (
-        <p role="alert" className="text-body text-warning">
-          Blocked: {pendingUnknowns.length} unknown license(s) need an allow/deny decision.
-        </p>
-      ) : null}
-      {rowError !== '' ? (
-        <p role="alert" className="text-body text-danger">
-          ✘ {rowError}
-        </p>
-      ) : null}
-
-      <table className="mt-2 w-full">
-        <thead>
-          <tr className="text-caption text-muted">
-            <th className="text-left">Package</th>
-            <th className="text-left">Declared</th>
-            <th className="text-left">Normalized</th>
-            <th className="text-left">Category</th>
-            <th className="text-left">Decision</th>
-          </tr>
-        </thead>
-        <tbody>
-          {report.rows.map(row => (
-            <tr
-              key={`${row.package}-${row.version}`}
-              data-testid={`license-${row.package}`}
-              data-decision={row.decision}
-            >
-              <td className="text-body">
-                {row.package} {row.version}
-              </td>
-              <td className="text-caption">{row.declared}</td>
-              <td className="text-caption">{row.normalized}</td>
-              <td className="text-caption">{row.category}</td>
-              <td className={`text-caption ${row.decision === 'deny' ? 'text-danger' : ''}`}>
-                {row.decision}
-                {row.decision === 'deny' ? ' — locked: hard matrix deny cannot be allowed' : ''}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      {report.gplWarnings.length > 0 ? (
-        <section aria-label="gpl warnings">
-          <h3 className="text-body font-semibold">GPL warnings</h3>
-          <ul>
-            {report.gplWarnings.map(w => (
-              <li
-                key={`${w.package}-${w.license}`}
-                className="text-body"
-                data-testid={`gpl-${w.package}`}
-              >
-                {w.package} {w.version} — {w.license} ({w.severity}): {w.suggestion}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {report.dualLicenses.length > 0 ? (
-        <section aria-label="dual licenses">
-          <h3 className="text-body font-semibold">Dual-license options</h3>
-          <ul>
-            {report.dualLicenses.map(d => (
-              <li key={d.expression} className="text-body">
-                {d.expression} → use {d.recommended}
-                {d.alternatives.length > 0 ? ` (alternatives: ${d.alternatives.join(', ')})` : ''}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {report.unknown.length > 0 ? (
-        <section aria-label="pending unknowns">
-          <h3 className="text-body font-semibold">Unknown licenses</h3>
-          <ul>
-            {report.unknown.map(u => (
-              <LicenseUnknownRow
-                key={licenseIdOf(u)}
-                entry={u}
-                {...(decided.get(licenseIdOf(u)) !== undefined
-                  ? { override: decided.get(licenseIdOf(u)) as UnknownVerdict }
-                  : {})}
-                onDecide={decide}
-              />
-            ))}
-          </ul>
-        </section>
-      ) : null}
+    <section aria-label="Licences" className="space-y-4">
+      {remote.status === 'loading' && <p className="text-muted">Loading the licence report…</p>}
+      {remote.status === 'error' && <Notice tone="danger">{remote.message}</Notice>}
+      {failure !== '' && <Notice tone="danger">That decision was not saved. {failure}</Notice>}
+      {report === null && (
+        <p className="text-muted">This run stopped before it checked the licences.</p>
+      )}
+      {report != null && <LicenseView report={report} onDecide={decide} />}
     </section>
   );
 }

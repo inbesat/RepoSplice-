@@ -79,11 +79,11 @@ export class CostTracker {
   }
 
   /** Add usage from one provider call and update totals. */
-  add(usage: TokenUsage): void {
+  add(usage: TokenUsage, model: ModelSpec = this.#model): void {
     this.#totalUsage.input += usage.input;
     this.#totalUsage.output += usage.output;
     this.#totalUsage.total += usage.total;
-    const cost = estimateCost(this.#model, usage);
+    const cost = estimateCost(model, usage);
     this.#totalCost += cost.total;
     this.#calls++;
   }

@@ -49,10 +49,9 @@ describe('core build (P-062 tsup)', () => {
     expect(dts).toContain('configJsonSchema');
     expect(dts).toContain('CORE_NAME');
 
-    // Both bundles load under plain node with the public surface intact.
-    // The ESM import below is type-checked against dist/index.d.ts, which
-    // is itself the proof that emitted types resolve for external imports.
-    const esm = await import('../../dist/index.js');
+    // Load the artifact at runtime so a clean checkout can typecheck before building.
+    const esmUrl = new URL('../../dist/index.js', import.meta.url).href;
+    const esm = (await import(esmUrl)) as typeof import('../index.js');
     expect(esm.CORE_NAME).toBe('@repo-stitcher/core');
     expect(esm.STITCH_ERROR_CODES).toHaveLength(59);
 

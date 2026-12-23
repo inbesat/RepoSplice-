@@ -43,7 +43,9 @@ class FakeWebSocket implements FakeSocket {
     this.onopen?.();
   }
 
-  serverSend(envelope: Omit<WsEnvelope, 'ts'> & { ts?: number }): void {
+  serverSend(
+    envelope: Omit<WsEnvelope, 'id' | 'ts'> & { id?: string; ts?: number | string }
+  ): void {
     this.onmessage?.({
       data: JSON.stringify({ ts: Date.now(), ...envelope }),
     });
@@ -196,5 +198,18 @@ describe('WsClient', () => {
     sock.serverSend({ id: 's2', topic: 'merge', payload: 'b' });
     expect(got).toEqual(['a', 'b']);
     c.close();
+  });
+
+  it('delivers each progress frame from the CLI hub without an id', () => {
+    const client = makeClient();
+    const received: string[] = [];
+    client.subscribe<string>('merge', payload => received.push(payload));
+    client.connect();
+    const socket = lastSocket();
+    socket.serverOpen();
+    socket.serverSend({ topic: 'merge', ts: '2026-11-29T00:00:00Z', payload: 'sources' });
+    socket.serverSend({ topic: 'merge', ts: '2026-11-29T00:00:00Z', payload: 'sandbox' });
+    expect(received).toEqual(['sources', 'sandbox']);
+    client.close();
   });
 });

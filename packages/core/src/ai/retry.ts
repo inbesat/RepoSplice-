@@ -120,7 +120,7 @@ export async function withRetry<T>(
       if (!retryable(e) || attempt === attempts - 1) {
         return err({
           code: 'RETRY_EXHAUSTED',
-          message: e instanceof Error ? e.message : String(e),
+          message: messageOf(e),
         });
       }
 
@@ -146,8 +146,16 @@ export async function withRetry<T>(
   // Should not reach here, but TypeScript needs it
   return err({
     code: 'RETRY_EXHAUSTED',
-    message: lastError instanceof Error ? lastError.message : String(lastError),
+    message: messageOf(lastError),
   });
+}
+
+/** Providers may throw a plain `ProviderError` object, not an `Error`. */
+function messageOf(cause: unknown): string {
+  if (typeof cause === 'object' && cause !== null && 'message' in cause) {
+    return String(cause.message);
+  }
+  return String(cause);
 }
 
 /**

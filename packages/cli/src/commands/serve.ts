@@ -19,14 +19,25 @@
 // `stitch.db` handle (WAL checkpoint on close), after the server has stopped.
 
 import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import { err, ok, type Result } from 'neverthrow';
-import { openSqlite, STITCH_DB_FILENAME, type StitchError } from '@repo-stitcher/core';
+import {
+  JobQueue,
+  openSqlite,
+  STITCH_DB_FILENAME,
+  sweepStale,
+  type SqliteHandle,
+  type StitchError,
+} from '@repo-stitcher/core';
 import type { GlobalOptions } from '../globals.js';
 import { DEFAULT_SERVE_HOST, DEFAULT_SERVE_PORT, createApp } from '../server/app.js';
 import { buildHashOf } from '../server/static.js';
+import { readJobHistory } from '../server/job-history.js';
+import type { BrowserWorkspaceOptions } from '../server/browser-workspace.js';
+import { loadConfig, openStore } from '../config.js';
 import { describePerf, parsePerfFlags, type PerfConfig, type PerfFlagsInput } from '../flags.js';
 
 /** What the command accepts, on top of the globals. */
@@ -37,6 +48,7 @@ export interface ServeOptions extends GlobalOptions {
   port?: number | string;
   /** `--no-web` (commander sets this to `false`): skip the web UI; keep /health, /api, /ws. */
   web?: boolean;
+  resume?: boolean;
   // P-204 perf flags — parsed and reported, since the app itself (P-043/P-193)
   // has no knobs to thread into yet.
   /** `--jobs <n>`: parallel sandbox/build jobs. */
@@ -70,10 +82,14 @@ export interface ServeDeps {
   probePort?: (host: string, port: number) => Promise<Result<void, StitchError>>;
   /**
    * Open the P-187 audit store; its `close()` IS the shutdown flush.
-   * Default: core's `openSqlite` on `<cwd>/stitch.db`. Only `close()` is used,
-   * so the dependency stays wide-open to whichever durable store owns it.
+   * Default: core's `openSqlite` on `<cwd>/stitch.db`. Query-capable handles
+   * supply the job history and startup recovery reads.
    */
-  openAuditDb?: (filePath: string) => Promise<Result<{ close(): void }, StitchError>>;
+  openAuditDb?: (
+    filePath: string
+  ) => Promise<
+    Result<Pick<SqliteHandle, 'close'> & Partial<Pick<SqliteHandle, 'exec' | 'query'>>, StitchError>
+  >;
   /** Register the SIGINT handler. Default: `process.once`. */
   registerSignal?: (handler: () => void) => void;
   /**
@@ -98,8 +114,11 @@ export function createShutdown(halt: {
     if (done) return;
     done = true;
     // Graceful stop (no `closeActiveConnections`): inflight responses finish.
-    await Promise.resolve(halt.stop());
-    halt.closeAudit();
+    try {
+      await Promise.resolve(halt.stop());
+    } finally {
+      halt.closeAudit();
+    }
     halt.write?.('stitch serve stopped. (SIGINT)');
   };
 }
@@ -122,10 +141,7 @@ function probePortDefault(host: string, port: number): Promise<Result<void, Stit
         })
       );
     });
-    server.once('listening', () => {
-      server.close();
-      settle(ok(undefined));
-    });
+    server.once('listening', () => server.close(() => settle(ok(undefined))));
     try {
       server.listen(port, host);
     } catch (cause: unknown) {
@@ -135,12 +151,15 @@ function probePortDefault(host: string, port: number): Promise<Result<void, Stit
   });
 }
 
-// shortcut: webDist is resolved against the SOURCE tree (packages/web/dist); a
-// bundled binary would resolve elsewhere and fall back to the stub page —
-// relocation belongs to a release/packaging step.
 function webDistPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url)); // …/packages/cli/src/commands
-  return join(here, '..', '..', '..', 'web', 'dist');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const sourceLayout = resolve(here, '../../../web/dist');
+  const bundleLayout = resolve(here, '../../web/dist');
+  const bundled = resolve(here, 'web');
+  return (
+    [bundled, sourceLayout, bundleLayout].find(path => existsSync(join(path, 'index.html'))) ??
+    sourceLayout
+  );
 }
 
 /**
@@ -194,15 +213,65 @@ export async function serve(
   const cwd = opts.cwd === undefined ? process.cwd() : resolve(opts.cwd);
   const audit = await openAuditDb(join(cwd, STITCH_DB_FILENAME));
   if (audit.isErr()) return err(audit.error);
+  const database = audit.value;
+  const jobs =
+    database.exec && database.query
+      ? new JobQueue({
+          db: {
+            close: database.close.bind(database),
+            exec: database.exec.bind(database),
+            query: database.query.bind(database),
+          },
+        })
+      : undefined;
+  if (jobs !== undefined && opts.resume !== false) {
+    const recovered = await sweepStale(jobs, { owner: 'stitch serve' });
+    if (recovered.isErr()) {
+      database.close();
+      return err(recovered.error);
+    }
+  }
+
+  let closeWorkspace = async (): Promise<void> => undefined;
+  let browserWorkspace: BrowserWorkspaceOptions | undefined;
+  if (jobs !== undefined) {
+    const config = loadConfig({ cwd, ...(opts.configPath ? { config: opts.configPath } : {}) });
+    const store = openStore();
+    if (config.isErr() || store.isErr()) {
+      database.close();
+      if (config.isErr()) return err(config.error);
+      if (store.isErr()) return err(store.error);
+    } else {
+      const token = config.value.github.token;
+      browserWorkspace = {
+        globals: { ...opts, cwd },
+        store: store.value,
+        jobs,
+        onReady: close => {
+          closeWorkspace = close;
+        },
+        ...(token ? { token } : {}),
+        ...(perf === undefined ? {} : { perf }),
+      };
+    }
+  }
 
   const webDist = opts.web === false ? undefined : webDistPath();
   // P-235: the identity of the web build this process serves — printed at
   // boot so the user knows which build they are looking at.
   const webBuild = webDist === undefined ? undefined : buildHashOf(webDist);
-  const app = createApp(webDist === undefined ? {} : { webDist });
+  const app = createApp({
+    ...(webDist === undefined ? {} : { webDist }),
+    ...(jobs === undefined ? {} : { data: { jobs: () => readJobHistory(jobs) } }),
+    ...(browserWorkspace === undefined ? {} : { browserWorkspace }),
+  });
 
   const stop = createShutdown({
-    stop: () => app.stop(),
+    // Cancel the open run first: its staged files must not outlive the server.
+    stop: async () => {
+      await closeWorkspace();
+      await app.stop();
+    },
     closeAudit: () => audit.value.close(),
     write,
   });
@@ -211,6 +280,7 @@ export async function serve(
   try {
     await runListen();
   } catch (cause: unknown) {
+    audit.value.close();
     const detail = cause instanceof Error ? cause.message : String(cause);
     return err({
       code: 'INTERNAL',

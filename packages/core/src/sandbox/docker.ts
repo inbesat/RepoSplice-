@@ -42,6 +42,7 @@ export interface DockerClientOptions {
   host?: string;
   port?: number;
   timeoutMs?: number;
+  headers?: Record<string, string>;
 }
 
 /** Default Unix socket; Windows uses the docker npipe. */
@@ -80,6 +81,7 @@ export function createDockerClient(
       const docker = new Docker({
         host: options.host,
         port,
+        ...(options.headers !== undefined ? { headers: options.headers } : {}),
         ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
       });
       return ok({ docker, transport: { host: options.host, port } });

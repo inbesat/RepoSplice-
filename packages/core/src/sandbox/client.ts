@@ -27,25 +27,38 @@
 //   splits them, falls back to "everything is stdout" for a raw/TTY stream, and
 //   keeps at most `maxLogLines` per stream so a chatty build cannot exhaust
 //   memory (the phase handoff's explicit requirement).
-// - **Network posture is explicit.** `networkAllow: false` (config
-//   `sandbox.networkAllow`, see ADR-041) OR `spec.networkDisabled` starts the
-//   container with `NetworkMode: 'none'`.
+// - **Network is denied by default.** Only `spec.networkDisabled: false` opts
+//   into online execution, and a client-wide deny still overrides that opt-in.
 
 import { ok, err, type Result } from 'neverthrow';
 import { createWriteStream } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rename, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type Docker from 'dockerode';
 import { type StitchError } from '../result/index.js';
 import { createDockerClient, pingDocker, type DockerClientOptions } from './docker.js';
 import { safeEnvPlan, scrubSecrets, type EnvPolicy } from './secrets.js';
+import { DEFAULT_LIMITS, type LimitsConfig } from './limits.js';
+import { collectDockerLogs, DockerLogTail } from './logs.js';
 
 /** How many log lines per stream are kept (the phase handoff's bound). */
 export const MAX_CONTAINER_LOG_LINES = 500;
 
 /** Default wall-clock budget for one container run. */
 export const DEFAULT_RUN_TIMEOUT_MS = 600_000;
+export const DEFAULT_MAX_CAPTURE_BYTES = 100 * 1024 * 1024;
+
+class ArtifactLimitError extends Error {
+  constructor(
+    readonly bytes: number,
+    readonly limitBytes: number
+  ) {
+    super(`artifact exceeded ${limitBytes} bytes`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Narrow structural dockerode seam (real client satisfies it; tests fake it)
@@ -57,6 +70,11 @@ export interface HostConfigLike {
   Memory?: number;
   NanoCpus?: number;
   NetworkMode?: string;
+  ReadonlyRootfs?: boolean;
+  CapDrop?: string[];
+  CapAdd?: string[];
+  SecurityOpt?: string[];
+  Tmpfs?: Record<string, string>;
 }
 
 /**
@@ -89,7 +107,11 @@ export interface ContainerLike {
     condition?: 'not-running' | 'next-exit' | 'removed';
     abortSignal?: AbortSignal;
   }): Promise<unknown>;
-  logs(options?: { stdout?: boolean; stderr?: boolean }): Promise<Buffer | string>;
+  logs(options?: {
+    stdout?: boolean;
+    stderr?: boolean;
+    follow?: boolean;
+  }): Promise<Buffer | string | NodeJS.ReadableStream>;
   remove(options?: { force?: boolean; v?: boolean }): Promise<unknown>;
   stats(options?: { stream?: false }): Promise<unknown>;
   inspect(): Promise<unknown>;
@@ -158,7 +180,7 @@ function adaptContainer(container: Docker.Container): ContainerLike {
     id: container.id,
     start: () => container.start(),
     wait: options => container.wait(options ?? {}),
-    logs: options => container.logs(options ?? {}),
+    logs: options => container.logs({ ...options, follow: true }),
     remove: options => container.remove(options ?? {}),
     stats: options => container.stats(options ?? {}),
     inspect: () => container.inspect(),
@@ -190,6 +212,8 @@ export interface ContainerSpec {
   image: string;
   workingDir: string;
   bindMounts?: { host: string; container: string }[];
+  /** Only the separate dependency-install phase needs a writable image layer. */
+  readOnlyRootfs?: boolean;
   env?: Record<string, string>;
   cmd?: string[];
   memory?: number;
@@ -200,9 +224,9 @@ export interface ContainerSpec {
 /** What a finished container reports. */
 export interface ContainerRun {
   exitCode: number;
-  /** Captured stdout, newest lines kept, bounded by `maxLogLines`. */
+  /** Newest stdout: line cap, 1 MiB total, 16 KiB per line. */
   stdout: string[];
-  /** Captured stderr, newest lines kept, bounded by `maxLogLines`. */
+  /** Newest stderr: line cap, 1 MiB total, 16 KiB per line. */
   stderr: string[];
   durationMs: number;
   /** Host archive path, when `RunOptions.capture` succeeded. */
@@ -255,7 +279,7 @@ export interface RunOptions {
    * is what this requests. A failed capture never fails the run (the command
    * ran); the absence is reported by an undefined `capturedArchive`.
    */
-  capture?: { containerPath: string; hostDir: string };
+  capture?: { containerPath: string; hostDir: string; maxBytes?: number };
   /**
    * P-173: receive the container's output lines.
    *
@@ -271,9 +295,11 @@ export interface RunOptions {
 export interface SandboxClientOptions {
   /** The dockerode instance (or a fake). Required — never a hidden global. */
   docker: DockerLike;
+  /** Resolved memory/CPU config; explicit per-spec resource limits take precedence. */
+  limits?: Pick<LimitsConfig, 'memMb' | 'cpuCount'>;
   /**
    * Whether containers may reach the network. `false` forces
-   * `NetworkMode: 'none'`. Default `true` (the pre-P-168 behaviour).
+   * `NetworkMode: 'none'`. Otherwise only an explicit per-run opt-in is online.
    */
   networkAllowed?: boolean;
   /** Per-stream log-line cap. Default {@link MAX_CONTAINER_LOG_LINES}. */
@@ -290,6 +316,7 @@ export interface SandboxClientOptions {
 
 /** Options for {@link SandboxClient.create}: a real dockerode client + policy. */
 export interface SandboxClientFactoryOptions extends DockerClientOptions {
+  limits?: Pick<LimitsConfig, 'memMb' | 'cpuCount'>;
   networkAllowed?: boolean;
   maxLogLines?: number;
   /** P-179: the environment policy. Default `'block'`. */
@@ -330,28 +357,9 @@ export function demuxDockerLogs(
   buffer: Buffer,
   maxLines: number = MAX_CONTAINER_LOG_LINES
 ): { stdout: string[]; stderr: string[] } {
-  const stdout: string[] = [];
-  const stderr: string[] = [];
-  let offset = 0;
-  let demuxed = false;
-  while (offset + 8 <= buffer.length) {
-    const streamType = buffer[offset];
-    if (streamType !== 1 && streamType !== 2) break;
-    const size = buffer.readUInt32BE(offset + 4);
-    if (offset + 8 + size > buffer.length) break;
-    const payload = buffer.subarray(offset + 8, offset + 8 + size).toString('utf8');
-    for (const line of payload.split('\n')) {
-      if (line !== '') (streamType === 1 ? stdout : stderr).push(line);
-    }
-    offset += 8 + size;
-    demuxed = true;
-  }
-  if (!demuxed) {
-    for (const line of buffer.toString('utf8').split('\n')) {
-      if (line !== '') stdout.push(line);
-    }
-  }
-  return { stdout: stdout.slice(-maxLines), stderr: stderr.slice(-maxLines) };
+  const tail = new DockerLogTail(Math.max(0, maxLines));
+  tail.append(buffer);
+  return tail.finish();
 }
 
 /** Read a nested number out of an unknown stats blob. */
@@ -403,9 +411,11 @@ export class SandboxClient {
   readonly #maxLogLines: number;
   readonly #envPolicy: EnvPolicy;
   readonly #allowedEnv: readonly string[];
+  readonly #limits: Pick<LimitsConfig, 'memMb' | 'cpuCount'>;
 
   constructor(options: SandboxClientOptions) {
     this.#docker = options.docker;
+    this.#limits = options.limits ?? DEFAULT_LIMITS;
     this.#networkAllowed = options.networkAllowed ?? true;
     this.#maxLogLines = Math.max(1, options.maxLogLines ?? MAX_CONTAINER_LOG_LINES);
     this.#envPolicy = options.envPolicy ?? 'block';
@@ -424,6 +434,7 @@ export class SandboxClient {
     return ok(
       new SandboxClient({
         docker: adaptDocker(created.value.docker),
+        ...(options.limits !== undefined ? { limits: options.limits } : {}),
         ...(options.networkAllowed !== undefined ? { networkAllowed: options.networkAllowed } : {}),
         ...(options.maxLogLines !== undefined ? { maxLogLines: options.maxLogLines } : {}),
         ...(options.envPolicy !== undefined ? { envPolicy: options.envPolicy } : {}),
@@ -637,7 +648,8 @@ export class SandboxClient {
         const captured = await this.#copyArchive(
           container,
           opts.capture.containerPath,
-          opts.capture.hostDir
+          opts.capture.hostDir,
+          { maxBytes: opts.capture.maxBytes ?? DEFAULT_MAX_CAPTURE_BYTES }
         );
         if (captured.isOk()) capturedArchive = captured.value;
       }
@@ -665,18 +677,20 @@ export class SandboxClient {
   async copyFrom(
     containerOrId: string | ContainerLike,
     containerPath: string,
-    hostDir: string
+    hostDir: string,
+    options: { maxBytes?: number; runId?: string } = {}
   ): Promise<Result<string, StitchError>> {
     const container =
       typeof containerOrId === 'string' ? this.#docker.getContainer(containerOrId) : containerOrId;
-    return this.#copyArchive(container, containerPath, hostDir);
+    return this.#copyArchive(container, containerPath, hostDir, options);
   }
 
   /** The archive write, shared by `copyFrom` and `run`'s in-lifetime capture. */
   async #copyArchive(
     container: ContainerLike,
     containerPath: string,
-    hostDir: string
+    hostDir: string,
+    options: { maxBytes?: number; runId?: string } = {}
   ): Promise<Result<string, StitchError>> {
     if (containerPath.trim() === '') {
       return err({
@@ -698,7 +712,31 @@ export class SandboxClient {
       const trimmed = containerPath.replace(/[/\\]+$/, '');
       const name = basename(trimmed);
       const target = join(hostDir, `${name === '' ? 'archive' : name}.tar`);
-      await pipeline(archive, createWriteStream(target));
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      let bytes = 0;
+      const limit = options.maxBytes ?? Number.POSITIVE_INFINITY;
+      const bound = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          bytes += chunk.length;
+          callback(bytes > limit ? new ArtifactLimitError(bytes, limit) : null, chunk);
+        },
+      });
+      try {
+        await pipeline(archive, bound, createWriteStream(temporary));
+        await rename(temporary, target);
+      } catch (cause: unknown) {
+        await unlink(temporary).catch(() => undefined);
+        if (cause instanceof ArtifactLimitError && options.runId !== undefined) {
+          return err({
+            code: 'SANDBOX_ARTIFACT_LIMIT',
+            runId: options.runId,
+            bytes: cause.bytes,
+            limitBytes: cause.limitBytes,
+            message: `run ${options.runId} artifact exceeded ${cause.limitBytes} bytes (${containerPath})`,
+          });
+        }
+        throw cause;
+      }
       return ok(target);
     } catch (cause: unknown) {
       return err({
@@ -813,15 +851,24 @@ export class SandboxClient {
 
   /** The `createContainer` options for a spec. Exposed for assertions. */
   #createOptions(spec: ContainerSpec): ContainerCreateOptionsLike {
-    const env =
-      spec.env === undefined ? undefined : Object.entries(spec.env).map(([k, v]) => `${k}=${v}`);
-    const binds = spec.bindMounts?.map(mount => `${mount.host}:${mount.container}`);
-    const disableNetwork = spec.networkDisabled === true || !this.#networkAllowed;
+    // Go and other XDG-aware tools need a writable cache with a read-only rootfs.
+    const env = Object.entries({ XDG_CACHE_HOME: '/tmp/.cache', ...spec.env }).map(
+      ([k, v]) => `${k}=${v}`
+    );
+    // ADR-044: project commands write in-tree; workspace binds intentionally stay RW.
+    const binds = spec.bindMounts?.map(mount => `${mount.host}:${mount.container}:rw`);
+    const disableNetwork = spec.networkDisabled !== false || !this.#networkAllowed;
     const hostConfig: HostConfigLike = {
       ...(binds !== undefined ? { Binds: binds } : {}),
-      ...(spec.memory !== undefined ? { Memory: spec.memory } : {}),
-      ...(spec.cpus !== undefined ? { NanoCpus: Math.round(spec.cpus * 1e9) } : {}),
+      Memory: spec.memory ?? this.#limits.memMb * 1024 * 1024,
+      NanoCpus: Math.round((spec.cpus ?? this.#limits.cpuCount) * 1e9),
       ...(disableNetwork ? { NetworkMode: 'none' } : {}),
+      ReadonlyRootfs: spec.readOnlyRootfs ?? true,
+      CapDrop: ['ALL'],
+      // RW bind files belong to the host uid, not necessarily the image's root uid.
+      CapAdd: ['DAC_OVERRIDE'],
+      SecurityOpt: ['no-new-privileges'],
+      Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=256m,mode=1777' },
     };
     return {
       Image: spec.image,
@@ -895,9 +942,8 @@ export class SandboxClient {
   /** Read the container's logs; a failure yields empty streams, never err. */
   async #collectLogs(container: ContainerLike): Promise<{ stdout: string[]; stderr: string[] }> {
     try {
-      const raw = await container.logs({ stdout: true, stderr: true });
-      const buffer = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
-      return demuxDockerLogs(buffer, this.#maxLogLines);
+      const raw = await container.logs({ stdout: true, stderr: true, follow: true });
+      return await collectDockerLogs(raw, this.#maxLogLines);
     } catch {
       return { stdout: [], stderr: [] };
     }
@@ -915,9 +961,8 @@ export class SandboxClient {
     const container =
       typeof containerOrId === 'string' ? this.#docker.getContainer(containerOrId) : containerOrId;
     try {
-      const raw = await container.logs({ stdout: true, stderr: true });
-      const buffer = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
-      return ok(demuxDockerLogs(buffer, this.#maxLogLines));
+      const raw = await container.logs({ stdout: true, stderr: true, follow: true });
+      return ok(await collectDockerLogs(raw, this.#maxLogLines));
     } catch (cause: unknown) {
       return err({ code: 'DOCKER_ERROR', message: `logs failed: ${detailOf(cause)}` });
     }

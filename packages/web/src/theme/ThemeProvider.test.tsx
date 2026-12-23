@@ -71,11 +71,8 @@ describe('ThemeProvider', () => {
     const html = document.documentElement;
     expect(html.getAttribute('data-theme')).toBe('dark');
     expect(html.classList.contains('dark')).toBeTruthy();
-    // PATCH rides the P-225 settings contract, fire-and-forget.
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/settings',
-      expect.objectContaining({ method: 'PATCH' })
-    );
+    // The theme belongs to this browser, so the project's settings are not touched.
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('auto follows os', () => {
@@ -102,23 +99,25 @@ describe('ThemeProvider', () => {
     expect(html.getAttribute('data-theme')).toBe('light');
   });
 
-  it('persists choice', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
-    vi.stubGlobal('fetch', fetchMock);
-
-    render(
+  it('persists choice', () => {
+    const { unmount } = render(
       <ThemeProvider>
-        <Probe next="light" />
+        <Probe next="dark" />
       </ThemeProvider>
     );
-    fireEvent.click(screen.getByRole('button', { name: 'set light' }));
+    fireEvent.click(screen.getByRole('button', { name: 'set dark' }));
+    expect(localStorage.getItem('stitch-theme')).toBe('dark');
+    unmount();
 
-    expect(localStorage.getItem('stitch-theme')).toBe('light');
-    await vi.waitFor(() => {
-      expect(fetchMock).toHaveBeenCalled();
-      const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-      expect(String(call[1].body)).toBe(JSON.stringify({ appearance: { theme: 'light' } }));
-    });
+    render(<ThemeProvider>theme host</ThemeProvider>);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+  });
+
+  it('ignores a stored value it does not know', () => {
+    installMatchMedia(false);
+    localStorage.setItem('stitch-theme', 'sepia');
+    render(<ThemeProvider>theme host</ThemeProvider>);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
   });
 
   it('toggle accessible', () => {

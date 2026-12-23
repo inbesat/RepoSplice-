@@ -14,6 +14,7 @@ import { createApp, DEFAULT_SERVE_PORT } from '../server/app.js';
 import { createWsHub, echoMessage, type EchoTarget, type HubEnvelope } from '../server/ws.js';
 import { serve, createShutdown } from './serve.js';
 import { STITCH_VERSION } from '../program.js';
+import { readJobHistory } from '../server/job-history.js';
 
 /** `--no-web` app: every GET falls through to the friendly page. */
 function noWebApp(): ReturnType<typeof createApp> {
@@ -36,6 +37,41 @@ describe('stitch serve (P-193)', () => {
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, service: 'stitch', version: STITCH_VERSION });
   }, 15000);
+
+  it('serves persisted merge summaries without internal job context', async () => {
+    const started = '2026-11-24T00:00:00.000Z';
+    const app = createApp({
+      data: {
+        jobs: () =>
+          readJobHistory({
+            list: async () =>
+              ok([
+                {
+                  id: 'merge-proved',
+                  kind: 'merge',
+                  status: 'succeeded',
+                  createdAt: started,
+                  ctx: { internal: 'private' },
+                  result: { commitTarget: 'stitch-out' },
+                },
+                {
+                  id: 'merge-waiting',
+                  kind: 'merge',
+                  status: 'paused',
+                  createdAt: started,
+                  ctx: {},
+                },
+              ]),
+          }),
+      },
+    });
+    const response = await app.handle(new Request('http://localhost:3434/api/jobs'));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual([
+      { id: 'merge-proved', kind: 'merge', status: 'succeeded', started, result: 'stitch-out' },
+      { id: 'merge-waiting', kind: 'merge', status: 'interrupted', started },
+    ]);
+  });
 
   it('ws echo', async () => {
     // The echo contract the route wires: the exact message comes back.
@@ -168,5 +204,18 @@ describe('stitch serve (P-193)', () => {
     expect(result.error.code).toBe('INTERNAL');
     expect(result.error).toMatchObject({ message: expect.stringContaining('port 3434 busy') });
     expect(opened).toEqual([]);
+  });
+
+  it('closes the audit database when listening fails after the port probe', async () => {
+    const calls: string[] = [];
+    const result = await serve(BASE_OPTIONS, {
+      probePort: async () => ok(undefined),
+      openAuditDb: async () => ok(auditDb(calls)),
+      runListen: () => Promise.reject(new Error('port claimed after probe')),
+      registerSignal: () => void calls.push('signal'),
+    });
+
+    expect(result.isErr()).toBe(true);
+    expect(calls).toEqual(['audit']);
   });
 });

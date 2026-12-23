@@ -1,18 +1,12 @@
-// P-226 — the theme provider: one resolution rule, applied at the root.
+// P-226: the theme, applied once at the root.
 //
-// THE SPEC'S SHAPE: ThemeProvider reads the persisted choice
-// (auto | light | dark — P-225's appearance.theme), applies BOTH a
-// `data-theme` attribute (the spec's contract) AND the `.dark` class
-// (what P-209's tokens.css @custom-variant actually keys on — deviation
-// recorded in ADR-111), and in `auto` follows prefers-color-scheme live.
-// setTheme persists via the P-225 settings PATCH, with localStorage as
-// the guaranteed fallback — the PATCH is fire-and-forget (serve may be
-// unwired; a failed PATCH must never break theming).
+// The choice (auto, light or dark) belongs to this browser, so it is kept in localStorage.
+// The root gets a `data-theme` attribute and the `.dark` class that tokens.css reads. In
+// `auto` the page follows the operating system while it is open.
 
 import { createContext, type JSX, type ReactNode, useEffect, useMemo, useState } from 'react';
-import { patchSettings, type ThemeChoice } from '../api/settings.js';
+import type { ThemeChoice } from '../api/settings.js';
 
-/** Theme context: the raw choice, the persistence setter, the resolved mode. */
 export interface ThemeState {
   readonly theme: ThemeChoice;
   setTheme: (next: ThemeChoice) => void;
@@ -46,7 +40,6 @@ export function ThemeProvider({ children }: { children: ReactNode }): JSX.Elemen
   const [osDark, setOsDark] = useState(systemDark);
   const resolved: 'light' | 'dark' = theme === 'auto' ? (osDark ? 'dark' : 'light') : theme;
 
-  // Live OS flips while in auto.
   useEffect(() => {
     if (theme !== 'auto' || typeof window.matchMedia !== 'function') return undefined;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -56,7 +49,6 @@ export function ThemeProvider({ children }: { children: ReactNode }): JSX.Elemen
     return () => mq.removeEventListener('change', onChange);
   }, [theme]);
 
-  // One application point: attribute for the spec, class for the tokens.
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme', resolved);
@@ -72,10 +64,8 @@ export function ThemeProvider({ children }: { children: ReactNode }): JSX.Elemen
         try {
           localStorage.setItem(THEME_KEY, next);
         } catch {
-          // storage unavailable — the PATCH below is still authoritative
+          // Storage is blocked. The choice lasts until the page is closed.
         }
-        // shortcut: fire-and-forget PATCH; serve persistence lands with P-192 wiring.
-        void patchSettings({ appearance: { theme: next } }).catch(() => undefined);
       },
     }),
     [theme, resolved]

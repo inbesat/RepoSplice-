@@ -25,7 +25,6 @@
 import { err, ok, type Result } from 'neverthrow';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
 import { relative } from 'node:path';
 import { outputFile } from 'fs-extra';
 import pLimit from 'p-limit';
@@ -75,6 +74,8 @@ export interface ChecksumManifest {
   entries: ChecksumEntry[];
   /** SHA-256 over `{ algorithm, entries }` — see the module header, point 1. */
   manifestSha256: string;
+  /** Extra exclusions used when building this manifest. Absent on legacy manifests. */
+  ignore?: readonly string[];
 }
 
 /** What verification reports. */
@@ -123,10 +124,13 @@ async function hashFile(
 }
 
 /** The hash over the stable part of the manifest. */
-function computeManifestSha(entries: readonly ChecksumEntry[]): string {
+function computeManifestSha(entries: readonly ChecksumEntry[], ignore?: readonly string[]): string {
   // `generatedAt` is deliberately excluded (module header, point 1).
   return createHash(CHECKSUM_ALGORITHM)
-    .update(JSON.stringify({ algorithm: CHECKSUM_ALGORITHM, entries }), 'utf8')
+    .update(
+      JSON.stringify({ algorithm: CHECKSUM_ALGORITHM, entries, ...(ignore ? { ignore } : {}) }),
+      'utf8'
+    )
     .digest('hex');
 }
 
@@ -183,7 +187,8 @@ export async function buildChecksumManifest(
     generatedAt: (opts.now ?? (() => new Date().toISOString()))(),
     algorithm: CHECKSUM_ALGORITHM,
     entries,
-    manifestSha256: computeManifestSha(entries),
+    manifestSha256: computeManifestSha(entries, opts.ignore),
+    ...(opts.ignore ? { ignore: [...opts.ignore] } : {}),
   };
 
   if (opts.repoC === undefined) return ok(manifest);
@@ -227,33 +232,30 @@ export async function verifyChecksums(
     });
   }
 
-  const limit = pLimit(Math.max(1, opts.concurrency ?? DEFAULT_HASH_CONCURRENCY));
-  const checked = await Promise.all(
-    manifest.entries.map(entry =>
-      limit(async (): Promise<Result<string | undefined, StitchError>> => {
-        const absolute = `${repoPath.replace(/[/\\]+$/, '')}/${entry.path}`;
-        const exists = await stat(absolute).then(
-          () => true,
-          () => false
-        );
-        // Absent ⇒ a mismatch, not an error.
-        if (!exists) return ok(entry.path);
-        const digested = await hashFile(absolute);
-        if (digested.isErr()) return err(digested.error);
-        return ok(
-          digested.value.sha256 === entry.sha256 && digested.value.sizeBytes === entry.sizeBytes
-            ? undefined
-            : entry.path
-        );
-      })
-    )
-  );
-
-  const mismatches: string[] = [];
-  for (const result of checked) {
-    if (result.isErr()) return err(result.error);
-    if (result.value !== undefined) mismatches.push(result.value);
+  // Walk the actual tree instead of opening paths supplied by the manifest.
+  const current = await buildChecksumManifest(repoPath, {
+    ...opts,
+    ...(manifest.ignore ? { ignore: manifest.ignore } : {}),
+  });
+  if (current.isErr()) return err(current.error);
+  const mismatches = new Set<string>();
+  if (
+    manifest.algorithm !== CHECKSUM_ALGORITHM ||
+    manifest.manifestSha256 !== computeManifestSha(manifest.entries, manifest.ignore)
+  ) {
+    mismatches.add(CHECKSUM_MANIFEST_FILENAME);
   }
-  mismatches.sort((a, b) => a.localeCompare(b));
-  return ok({ valid: mismatches.length === 0, mismatches });
+  const actual = new Map(current.value.entries.map(entry => [entry.path, entry]));
+  for (const entry of manifest.entries) {
+    const found = actual.get(entry.path);
+    if (!found || found.sha256 !== entry.sha256 || found.sizeBytes !== entry.sizeBytes) {
+      mismatches.add(entry.path);
+    }
+    actual.delete(entry.path);
+  }
+  for (const path of actual.keys()) mismatches.add(path);
+  return ok({
+    valid: mismatches.size === 0,
+    mismatches: [...mismatches].sort((a, b) => a.localeCompare(b)),
+  });
 }

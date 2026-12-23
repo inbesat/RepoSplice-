@@ -126,6 +126,7 @@ export async function runBuild(
     workingDir: WORKSPACE_MOUNT,
     bindMounts,
     cmd: command,
+    networkDisabled: true,
     ...(opts.env !== undefined ? { env: opts.env } : {}),
   };
 

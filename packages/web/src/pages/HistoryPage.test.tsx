@@ -1,159 +1,139 @@
-// P-224 — HistoryPage tests. Jobs + WS mocked: fetch is stubbed, the live
-// feed is injected via the `feed` prop (no WsClient machinery here — P-223
-// tested the transport itself).
+// The list of runs, and the page of one run.
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JobSummary } from '../api/jobs.js';
-import { HistoryPage, type JobFeed } from './HistoryPage.js';
+import { useRunStore } from '../store/run.js';
+import { PROPOSAL, REVIEW } from '../test/fixtures.js';
+import { Refusal, serve } from '../test/server.js';
+import { HistoryPage } from './HistoryPage.js';
+import { JobPage } from './JobPage.js';
 
-const J1: JobSummary = {
+const MERGE: JobSummary = {
   id: 'j1',
   kind: 'merge',
   status: 'succeeded',
-  started: '2026-10-20T10:00:00Z',
-  finished: '2026-10-20T10:01:30Z',
+  started: '2026-12-20T10:00:00Z',
   durationMs: 90_000,
-  result: '12 files · 3 deps · 2 licenses',
+  prompt: 'Long dates',
+  sources: ['C:\\work\\ledger', 'acme/daykit'],
 };
-
-const J2: JobSummary = {
+const CHECK: JobSummary = {
   id: 'j2',
   kind: 'verify',
-  status: 'running',
-  started: '2026-10-20T11:00:00Z',
+  status: 'failed',
+  started: '2026-12-20T11:00:00Z',
 };
 
-const J3: JobSummary = {
-  id: 'j3',
-  kind: 'merge',
-  status: 'running',
-  started: '2026-10-20T12:00:00Z',
-};
-
-let list: JobSummary[];
-
-function jsonOk(body: unknown): Response {
-  return { ok: true, status: 200, json: async () => body } as Response;
+function open(answers: Record<string, unknown>, at = '/history') {
+  const server = serve(answers);
+  render(
+    <MemoryRouter initialEntries={[at]}>
+      <Routes>
+        <Route path="/history" element={<HistoryPage />} />
+        <Route path="/history/:jobId" element={<JobPage />} />
+        <Route path="/stitch" element={<p>Run page</p>} />
+      </Routes>
+    </MemoryRouter>
+  );
+  return server;
 }
 
-function jsonFail(status: number, message: string): Response {
-  return { ok: false, status, json: async () => ({ message }) } as Response;
-}
-
-const fetchMock = vi.fn();
-
-function mockDispatch(): void {
-  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/rerun')) {
-      return jsonOk({
-        id: 'j3-run',
-        kind: 'merge',
-        status: 'running',
-        started: '2026-10-20T13:00:00Z',
-      });
-    }
-    if (url === '/api/jobs') return jsonOk({ jobs: list });
-    return jsonFail(500, 'jobs store unavailable');
-  });
-}
-
-function renderPage(feed?: JobFeed): void {
-  render(<HistoryPage {...(feed !== undefined ? { feed } : {})} />);
-}
-
-beforeEach(() => {
-  list = [J1, J2];
-  fetchMock.mockReset();
-  vi.stubGlobal('fetch', fetchMock);
-  mockDispatch();
-});
-
+beforeEach(() => useRunStore.getState().reset());
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
 describe('HistoryPage', () => {
-  it('renders history', async () => {
-    renderPage();
-    await screen.findByText('j1');
-    expect(screen.getByText('j2')).toBeDefined();
-    expect(screen.getByText('1m 30s')).toBeDefined();
-    // expand-to-detail with result + links
-    fireEvent.click(screen.getByRole('button', { name: 'toggle j1' }));
-    const detail = await screen.findByTestId('detail-j1');
-    expect(detail.textContent).toContain('12 files · 3 deps · 2 licenses');
-    expect(detail.querySelector('a[href="/review"]')).not.toBeNull();
-    // a running row has no detail links until a result lands
-    fireEvent.click(screen.getByRole('button', { name: 'toggle j2' }));
-    const detail2 = screen.getByTestId('detail-j2');
-    expect(detail2.textContent).toContain('No result summary yet.');
-    expect(detail2.querySelector('a')).toBeNull();
+  it('lists runs with their request, repositories, status and length', async () => {
+    open({ '/api/jobs': { jobs: [MERGE, CHECK] } });
+    const row = within(await screen.findByTestId('job-j1'));
+    expect(row.getByRole('link', { name: 'Long dates' }).getAttribute('href')).toBe('/history/j1');
+    expect(row.getByText('ledger + daykit')).toBeTruthy();
+    expect(row.getByText('Succeeded')).toBeTruthy();
+    expect(row.getByText('1 min 30 s')).toBeTruthy();
+    expect(within(screen.getByTestId('job-j2')).queryByRole('button')).toBeNull();
   });
 
-  it('live ws update', async () => {
-    let handler: ((job: JobSummary) => void) | undefined;
-    const feed: JobFeed = h => {
-      handler = h;
-      return () => undefined;
-    };
-    list = [J1];
-    renderPage(feed);
-    await screen.findByText('j1');
-    // a brand-new running job is prepended…
-    act(() => {
-      handler?.(J3);
+  it('filters by status', async () => {
+    open({ '/api/jobs': { jobs: [MERGE, CHECK] } });
+    fireEvent.change(await screen.findByLabelText('Show'), { target: { value: 'failed' } });
+    expect(screen.queryByTestId('job-j1')).toBeNull();
+    expect(screen.getByTestId('job-j2')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Show'), { target: { value: 'cancelled' } });
+    expect(screen.getByText('No run has this status.')).toBeTruthy();
+  });
+
+  it('reads the list again when the live run changes', async () => {
+    const jobs = [CHECK];
+    open({ '/api/jobs': () => ({ jobs }) });
+    await screen.findByTestId('job-j2');
+    jobs.unshift(MERGE);
+    act(() => useRunStore.getState().apply({ type: 'phase', phase: 'published' }));
+    expect(await screen.findByTestId('job-j1')).toBeTruthy();
+  });
+
+  it('runs a merge again and goes to it, or says why it did not start', async () => {
+    let busy = true;
+    const server = open({
+      '/api/jobs': { jobs: [MERGE] },
+      '/api/jobs/j1/rerun': () => (busy ? new Refusal(409, 'A merge is already open.') : MERGE),
     });
-    await screen.findByText('j3');
-    const rows = document.querySelectorAll('[data-testid^="job-"]');
-    expect(rows[0]?.getAttribute('data-testid')).toBe('job-j3');
-    // …then patched in place when it finishes
-    act(() => {
-      handler?.({ ...J3, status: 'succeeded', durationMs: 2_500, result: '7 files' });
-    });
-    const row = await screen.findByTestId('job-j3');
-    expect(row.querySelector('[data-status]')?.getAttribute('data-status')).toBe('succeeded');
-    expect(row.textContent).toContain('2.5s');
+    fireEvent.click(await screen.findByRole('button', { name: /Run again/ }));
+    expect((await screen.findByRole('alert')).textContent).toContain('already open');
+    busy = false;
+    fireEvent.click(screen.getByRole('button', { name: /Run again/ }));
+    expect(await screen.findByText('Run page')).toBeTruthy();
+    expect(server.sent('/api/jobs/j1/rerun')).toHaveLength(2);
   });
 
-  it('filters', async () => {
-    renderPage();
-    await screen.findByText('j1');
-    expect(screen.getByText('j2')).toBeDefined();
-    fireEvent.change(screen.getByLabelText('filter kind'), { target: { value: 'verify' } });
-    expect(screen.queryByText('j1')).toBeNull();
-    expect(screen.getByText('j2')).toBeDefined();
-    fireEvent.change(screen.getByLabelText('filter kind'), { target: { value: 'all' } });
-    fireEvent.change(screen.getByLabelText('filter status'), { target: { value: 'succeeded' } });
-    expect(screen.getByText('j1')).toBeDefined();
-    expect(screen.queryByText('j2')).toBeNull();
-  });
-
-  it('rerun', async () => {
-    list = [J2];
-    renderPage();
-    await screen.findByText('j2');
-    fireEvent.click(screen.getByRole('button', { name: 'rerun j2' }));
-    await screen.findByText('j3-run');
-    const call = fetchMock.mock.calls.find(c => String(c[0]).includes('/rerun'));
-    expect(call).toBeDefined();
-    expect((call?.[1] as RequestInit).method).toBe('POST');
-    expect(JSON.parse(String((call?.[1] as RequestInit).body))).toEqual({ jobId: 'j2' });
-  });
-
-  it('empty error', async () => {
-    list = [];
-    renderPage();
-    await screen.findByText('No jobs yet.');
+  it('explains an empty history and a failed read', async () => {
+    open({ '/api/jobs': { jobs: [] } });
+    expect(await screen.findByText(/Nothing has been run yet/)).toBeTruthy();
     cleanup();
-    fetchMock.mockReset();
-    fetchMock.mockImplementation(async () => jsonFail(500, 'jobs store unavailable'));
-    renderPage();
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('jobs store unavailable');
-    // the empty-state line must not coexist with an error
-    expect(screen.queryByText('No jobs yet.')).toBeNull();
+    open({ '/api/jobs': new Refusal(500, 'Database is locked') });
+    expect((await screen.findByRole('alert')).textContent).toContain('Database is locked');
+    expect(screen.queryByText(/Nothing has been run yet/)).toBeNull();
+  });
+});
+
+describe('JobPage', () => {
+  it('shows the saved record of a run', async () => {
+    open(
+      {
+        '/api/jobs/j1': {
+          summary: MERGE,
+          extras: {
+            state: { ...REVIEW, phase: 'published', summary: { outputPath: 'C:\\work\\out' } },
+            proposal: PROPOSAL,
+            evidence: {
+              sandbox: {
+                logs: [],
+                limits: { timeoutMs: 600_000, memoryMb: 2048 },
+                verdict: 'pass',
+              },
+            },
+          },
+        },
+      },
+      '/history/j1'
+    );
+    expect((await screen.findByTestId('output-path')).textContent).toBe('C:\\work\\out');
+    expect(screen.getByTestId('rail-CREDITS.md')).toBeTruthy();
+    expect(screen.getAllByRole('tab').map(tab => tab.getAttribute('data-tab'))).toEqual([
+      'changes',
+      'checks',
+      'steps',
+    ]);
+  });
+
+  it('says when nothing more was saved, and when the run is unknown', async () => {
+    open({ '/api/jobs/j2': { summary: CHECK } }, '/history/j2');
+    expect(await screen.findByText(/No details were saved for this run/)).toBeTruthy();
+    cleanup();
+    open({}, '/history/gone');
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('could not be'));
   });
 });

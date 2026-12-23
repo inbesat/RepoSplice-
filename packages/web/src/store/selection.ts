@@ -7,16 +7,11 @@
 // a RESOLVED source" — `status === 'ready'`. A local source carries a `path`,
 // not a `ref`, so counting refs alone would deadlock the local-path flow.
 //
-// STALE DOWNSTREAM STATE (spec step 5): refs changing invalidates anything
-// built on them. P-215's files/resolutions don't exist yet, so the carrier
-// being cleared today is the flow's visited set: any slot change or swap
-// un-visits everything after Sources, and P-215 extends the same prune to its
-// own state when it lands.
+// Files belong to a repository, so changing a source clears what was picked from it.
 
 import { create } from 'zustand';
-import { devtools } from 'zustand/middleware';
+import { createJSONStorage, devtools, persist } from 'zustand/middleware';
 import type { SourceRecord } from '../api/repos.js';
-import { useFlowStore } from './flow.js';
 
 // P-214 SELECTIONS: `selectionA`/`selectionB` hold the repo-relative FILE
 // paths the user checked per slot (sorted) — the path-keyed, slot-keyed
@@ -37,6 +32,8 @@ export interface SourcesState {
   readonly selectionB: readonly string[];
   /** Append a resolved source to the slot's list (first call per record wins). */
   addSource: (slot: SourceSlot, record: SourceRecord) => void;
+  /** Choose a ready source as the first record in its slot. */
+  chooseSource: (slot: SourceSlot, record: SourceRecord) => void;
   /** Exchange the two slots (used when the sources were entered in the wrong order). */
   swapAB: () => void;
   /** P-215's `reset` seed. */
@@ -60,59 +57,74 @@ export function canProceedSourceSelection(state: {
   return hasResolvedSource(state.sourcesA) && hasResolvedSource(state.sourcesB);
 }
 
-/** Un-visit everything after Sources: the downstream state is stale now. */
-function pruneDownstream(): void {
-  useFlowStore.setState(state => ({ visited: state.visited.filter(id => id === 'sources') }));
-}
-
 export const useSourcesStore = create<SourcesState>()(
   devtools(
-    set => ({
-      sourcesA: [],
-      sourcesB: [],
-      selectionA: [],
-      selectionB: [],
-      addSource: (slot, record) =>
-        set(state => {
-          const list = slot === 'A' ? state.sourcesA : state.sourcesB;
-          if (list.some(existing => existing.id === record.id)) return state;
-          pruneDownstream();
-          const cleared = { selectionA: [], selectionB: [] }; // source changed — selections are stale
-          return slot === 'A'
-            ? { sourcesA: [...state.sourcesA, record], ...cleared }
-            : { sourcesB: [...state.sourcesB, record], ...cleared };
+    persist(
+      set => ({
+        sourcesA: [],
+        sourcesB: [],
+        selectionA: [],
+        selectionB: [],
+        addSource: (slot, record) =>
+          set(state => {
+            const list = slot === 'A' ? state.sourcesA : state.sourcesB;
+            if (list.some(existing => existing.id === record.id)) return state;
+            const cleared = { selectionA: [], selectionB: [] }; // source changed — selections are stale
+            return slot === 'A'
+              ? { sourcesA: [...state.sourcesA, record], ...cleared }
+              : { sourcesB: [...state.sourcesB, record], ...cleared };
+          }),
+        chooseSource: (slot, record) =>
+          set(state => {
+            const key = slot === 'A' ? 'sourcesA' : 'sourcesB';
+            const list = state[key];
+            if (record.status !== 'ready' || list[0]?.id === record.id) return state;
+            return {
+              [key]: [record, ...list.filter(existing => existing.id !== record.id)],
+              selectionA: [],
+              selectionB: [],
+            };
+          }),
+        swapAB: () =>
+          set(state => ({
+            sourcesA: state.sourcesB,
+            sourcesB: state.sourcesA,
+            selectionA: [],
+            selectionB: [],
+          })),
+        reset: () => set({ sourcesA: [], sourcesB: [], selectionA: [], selectionB: [] }),
+        setSelection: (slot, paths) =>
+          set(state => {
+            const next = [...paths].sort();
+            const current = slot === 'A' ? state.selectionA : state.selectionB;
+            if (
+              current.length === next.length &&
+              current.every((path, index) => path === next[index])
+            ) {
+              return state; // identical content — skip the re-render loop
+            }
+            return slot === 'A' ? { selectionA: next } : { selectionB: next };
+          }),
+        togglePath: (slot, path) =>
+          set(state => {
+            const current = slot === 'A' ? state.selectionA : state.selectionB;
+            const next = current.includes(path)
+              ? current.filter(existing => existing !== path)
+              : [...current, path].sort();
+            return slot === 'A' ? { selectionA: next } : { selectionB: next };
+          }),
+      }),
+      {
+        name: 'stitch-source-selection',
+        storage: createJSONStorage(() => sessionStorage),
+        partialize: ({ sourcesA, sourcesB, selectionA, selectionB }) => ({
+          sourcesA,
+          sourcesB,
+          selectionA,
+          selectionB,
         }),
-      swapAB: () => {
-        pruneDownstream();
-        set(state => ({
-          sourcesA: state.sourcesB,
-          sourcesB: state.sourcesA,
-          selectionA: [],
-          selectionB: [],
-        }));
-      },
-      reset: () => set({ sourcesA: [], sourcesB: [], selectionA: [], selectionB: [] }),
-      setSelection: (slot, paths) =>
-        set(state => {
-          const next = [...paths].sort();
-          const current = slot === 'A' ? state.selectionA : state.selectionB;
-          if (
-            current.length === next.length &&
-            current.every((path, index) => path === next[index])
-          ) {
-            return state; // identical content — skip the re-render loop
-          }
-          return slot === 'A' ? { selectionA: next } : { selectionB: next };
-        }),
-      togglePath: (slot, path) =>
-        set(state => {
-          const current = slot === 'A' ? state.selectionA : state.selectionB;
-          const next = current.includes(path)
-            ? current.filter(existing => existing !== path)
-            : [...current, path].sort();
-          return slot === 'A' ? { selectionA: next } : { selectionB: next };
-        }),
-    }),
+      }
+    ),
     { name: 'stitch-sources' }
   )
 );

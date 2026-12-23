@@ -55,10 +55,10 @@ export interface InstallSpec extends ContainerSpec {
 /** What a completed install reports. */
 export interface InstallResult {
   ecosystem: Ecosystem;
-  /** The command line that ran, space-joined for logs. `(cached)` on a hit. */
+  /** The command line that ran, space-joined for logs. */
   command: string;
   exitCode: number;
-  /** `false` when a P-178 cache hit skipped the install entirely. */
+  /** Whether dependencies were installed by this run. */
   installed: boolean;
   /**
    * Always `false`: the install must only touch files inside the mounted
@@ -69,7 +69,7 @@ export interface InstallResult {
   packageCount?: number;
   logs: { stdout: string[]; stderr: string[] };
   durationMs: number;
-  /** P-178: `true` when the install was skipped because the cache hit. */
+  /** Always false until dependency restoration is implemented. */
   cached?: boolean;
   /** P-178: the content key this install was looked up and recorded under. */
   cacheKey?: string;
@@ -101,8 +101,8 @@ export interface InstallOptions {
   /** Abort signal, forwarded to the container run. */
   signal?: AbortSignal;
   /**
-   * P-178: reuse a recorded install for the same content key instead of
-   * re-installing. Optional — with no cache the behaviour is unchanged.
+   * P-178: record install metadata for the dependency content key.
+   * Metadata alone never skips the install.
    */
   cache?: SandboxCache;
   /** P-178: inputs for the cache key (`includeFiles`, the full-tree gate). */
@@ -221,29 +221,13 @@ export async function installDeps(
   const cache = opts.cache;
   let cacheKey: string | undefined;
   if (cache !== undefined) {
-    // P-178: a repeat install for the same dependency state is skipped outright —
-    // no container is created at all. `get` computes and returns the key, which
-    // the store write below reuses, so the workspace is hashed only once.
+    // shortcut: metadata cannot restore dependencies; reinstall until a real layer/volume restore exists.
     const lookup = await restoreCache(cache, ecosystem, repoPath, opts.cacheKeyOptions ?? {});
     // A failed read is reported through the cache's `read-failed` event and
     // degrades to a miss: a cache is an optimization and must never block an
     // install that would otherwise succeed (P-177's degrade rule).
     if (lookup.isOk()) {
       cacheKey = lookup.value.cacheKey;
-      if (lookup.value.hit) {
-        return ok({
-          ecosystem,
-          command: '(cached)',
-          exitCode: 0,
-          installed: false,
-          cached: true,
-          cacheKey,
-          image: lookup.value.imageTag ?? opts.image ?? imageFor(ecosystem),
-          dirty: false,
-          logs: { stdout: [], stderr: [] },
-          durationMs: 0,
-        });
-      }
     }
   }
 
@@ -255,6 +239,7 @@ export async function installDeps(
     workingDir: WORKSPACE_MOUNT,
     // Read-write for install: the package manager must populate the workspace.
     bindMounts: [{ host: repoPath, container: WORKSPACE_MOUNT }],
+    readOnlyRootfs: false,
     cmd: command.value,
     networkDisabled: !networkAllowed,
   };
@@ -278,8 +263,7 @@ export async function installDeps(
 
   const packageCount = countInstalled(ecosystem, outcome.stdout);
 
-  // P-178: record the successful install so the next run for the same content
-  // skips it. Best-effort: a failed write is reported through the cache's
+  // P-178: record successful install metadata. Best-effort: a failed write is reported through the cache's
   // `write-failed` event and must not turn a successful install into a failure.
   if (cache !== undefined) {
     await saveCache(

@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { StitchError } from '../result/index.js';
 
 /** Bumped when a schema changes shape; surfaced in the OpenAPI document. */
-export const API_CONTRACT_VERSION = '1.0.0';
+export const API_CONTRACT_VERSION = '2.0.0';
 
 /** Where the JSON document is mounted by `stitch serve` (P-252 step 2). */
 export const API_DOCS_PATH = '/api-docs.json';
@@ -65,12 +65,89 @@ export const mergeSummarySchema = z.object({
   files: z.number().int().nonnegative(),
   deps: z.array(z.string()),
   licenses: z.array(z.string()),
+  outputPath: z.string().optional(),
+  jobId: z.string().optional(),
+  problem: z.string().optional(),
 });
 
 /** Body: the A/B selections (sorted repo-relative paths, ADR-099). */
 export const mergeRunRequestSchema = z.object({
   selectionA: z.array(z.string()),
   selectionB: z.array(z.string()),
+  sourceA: z.string().optional(),
+  sourceB: z.string().optional(),
+  prompt: z.string().max(8_000).optional(),
+});
+
+/** Body: change a proposal that is waiting for review. */
+export const mergeReviseRequestSchema = z
+  .object({
+    feedback: z.string().trim().min(1).max(8_000).optional(),
+    exclude: z.array(z.string().min(1)).min(1).max(200).optional(),
+  })
+  .refine(body => body.feedback !== undefined || body.exclude !== undefined, {
+    message: 'send feedback, files to exclude, or both',
+  });
+
+const activityEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('reasoning'), id: z.string(), text: z.string() }),
+  z.object({
+    type: z.literal('tool'),
+    id: z.string(),
+    toolName: z.string(),
+    args: z.record(z.string(), z.unknown()),
+    status: z.enum(['running', 'done', 'failed']),
+    summary: z.string().optional(),
+  }),
+  z.object({ type: z.literal('note'), id: z.string(), text: z.string() }),
+]);
+
+/** The dashboard's one active run. */
+export const mergeStateSchema = z.object({
+  phase: z.enum([
+    'idle',
+    'running',
+    'review',
+    'revising',
+    'publishing',
+    'published',
+    'rejected',
+    'cancelled',
+    'failed',
+  ]),
+  jobId: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  request: mergeRunRequestSchema.optional(),
+  stages: z.record(z.string(), z.string()),
+  activity: z.array(activityEventSchema),
+  summary: mergeSummarySchema.optional(),
+  error: z.object({ code: z.string(), message: z.string() }).optional(),
+  reason: z.string().optional(),
+});
+
+/** The proposal under review. */
+export const proposedDiffSchema = z.object({
+  files: z.array(
+    z.object({
+      path: z.string(),
+      kind: z.enum(['add', 'modify', 'delete']),
+      origin: z.enum(['agent', 'generated']),
+      oldText: z.string().optional(),
+      newText: z.string().optional(),
+      omitted: z.boolean().optional(),
+    })
+  ),
+  carried: z.array(z.object({ path: z.string(), source: z.enum(['A', 'B']) })),
+  agent: z
+    .object({
+      prompt: z.string(),
+      summary: z.string(),
+      model: z.string(),
+      tokens: z.number(),
+    })
+    .optional(),
+  problem: z.string().optional(),
 });
 
 /** Body: approve a proposal and create repo C. */
@@ -84,7 +161,13 @@ export const mergeApproveRequestSchema = z.object({
 export const mergeRejectRequestSchema = z.object({ reason: z.string().min(1) });
 
 export const jobKindSchema = z.enum(['merge', 'verify']);
-export const jobStatusSchema = z.enum(['running', 'succeeded', 'failed']);
+export const jobStatusSchema = z.enum([
+  'running',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
 
 /** One job history row (P-247). */
 export const jobSummarySchema = z.object({
@@ -95,6 +178,10 @@ export const jobSummarySchema = z.object({
   finished: z.string().optional(),
   durationMs: z.number().optional(),
   result: z.string().optional(),
+  /** The feature request, when the run had one. */
+  prompt: z.string().optional(),
+  /** The two sources, as the user named them. */
+  sources: z.array(z.string()).optional(),
 });
 
 /** One job's full detail (P-247). `extras` carries provenance/sandbox later. */
@@ -119,38 +206,67 @@ export const sessionBundleSchema = z.object({
   licenseDecisions: z.record(z.string(), z.enum(['allow', 'deny'])),
 });
 
-/** Effective settings as the web renders them (P-225). Never key VALUES. */
-export const settingsDataSchema = z.object({
-  model: z.string().optional(),
-  maxTokens: z.number().optional(),
-  streaming: z.boolean().optional(),
-  theme: z.enum(['light', 'dark', 'auto']).optional(),
-  licensePolicy: z.record(z.enum(['allow', 'warn', 'deny']), z.array(z.string())).optional(),
-  timeoutSec: z.number().optional(),
-  memory: z.string().optional(),
-  offline: z.boolean().optional(),
-  keys: z.record(z.string(), z.boolean()).optional(),
-  locale: z.string().optional(),
+const agentProviderSchema = z.enum(['anthropic', 'openrouter', 'openai', 'ollama']);
+const licenseListsSchema = z.object({
+  allow: z.array(z.string().min(1).max(100)).max(200),
+  warn: z.array(z.string().min(1).max(100)).max(200),
+  deny: z.array(z.string().min(1).max(100)).max(200),
 });
 
-/** Deep-partial patch body for PATCH /api/settings (P-225/P-229/P-234). */
-export const settingsPatchSchema = z.object({
-  openrouter: z.object({ defaultModel: z.string().optional() }).optional(),
+/** Effective settings. Reports which keys are set, never a value. */
+export const settingsDataSchema = z.object({
+  agent: z.object({
+    provider: agentProviderSchema.optional(),
+    model: z.string().optional(),
+    maxTokens: z.number(),
+    maxCostUsd: z.number(),
+    ready: z.boolean(),
+    using: z.object({ provider: agentProviderSchema, model: z.string() }).optional(),
+    reason: z.string().optional(),
+  }),
+  ollamaUrl: z.string().optional(),
+  sandbox: z.object({
+    timeoutSec: z.number(),
+    memory: z.string(),
+    network: z.boolean(),
+    image: z.string().optional(),
+  }),
+  licensePolicy: licenseListsSchema,
+  keys: z.record(z.string(), z.boolean()),
+  offline: z.boolean(),
+  file: z.string(),
+});
+
+/** Deep-partial patch body. `null` clears a value. Unknown fields are refused. */
+export const settingsPatchSchema = z.strictObject({
   agent: z
-    .object({ maxTokens: z.number().optional(), maxCostUsd: z.number().optional() })
+    .strictObject({
+      provider: agentProviderSchema.nullable().optional(),
+      model: z.string().trim().min(1).max(200).nullable().optional(),
+      maxTokens: z.number().int().nonnegative().optional(),
+      maxCostUsd: z.number().nonnegative().optional(),
+    })
     .optional(),
-  licensePolicy: z.record(z.enum(['allow', 'warn', 'deny']), z.array(z.string())).optional(),
+  ollamaUrl: z
+    .url({ protocol: /^https?$/ })
+    .nullable()
+    .optional(),
   sandbox: z
-    .object({
-      limits: z
-        .object({ timeout: z.number().optional(), memory: z.string().optional() })
+    .strictObject({
+      timeoutSec: z.number().int().min(10).max(7_200).optional(),
+      memory: z
+        .string()
+        .regex(/^\d+(?:\.\d+)?\s*(?:[kmg]i?b?)$/i, 'use a size such as 2g or 512m')
+        .optional(),
+      network: z.boolean().optional(),
+      image: z
+        .string()
+        .regex(/^[a-z0-9][\w./:@-]{0,254}$/i, 'use an image name such as oven/bun:1.1')
+        .nullable()
         .optional(),
     })
     .optional(),
-  appearance: z.object({ theme: z.enum(['light', 'dark', 'auto']).optional() }).optional(),
-  network: z.object({ offline: z.boolean().optional() }).optional(),
-  tour: z.object({ dismissed: z.boolean().optional() }).optional(),
-  i18n: z.object({ locale: z.string().optional() }).optional(),
+  licensePolicy: licenseListsSchema.optional(),
 });
 
 /** GET /health (P-193's own contract, kept as it was). */
@@ -175,7 +291,11 @@ export const jobListResponseSchema = z.union([
 ]);
 
 /** `{ warnings: [...] }` (P-230 session import). */
-export const sessionImportResponseSchema = z.object({ warnings: z.array(z.string()) });
+export const sessionImportResponseSchema = z.object({
+  warnings: z.array(z.string()),
+  /** The sources as this machine now knows them. Their ids may differ. */
+  sources: z.object({ A: z.array(sourceRecordSchema), B: z.array(sourceRecordSchema) }),
+});
 
 /** The two tree read modes (P-213 flat list, P-232 page). */
 export const treeResponseSchema = z.union([z.array(treeEntrySchema), treePageSchema]);
@@ -214,7 +334,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/repos/sources',
     summary: 'Every configured A/B source (P-215).',
     response: z.object({ sources: z.array(sourceRecordSchema) }),
-    placeholderResponse: true,
   },
   {
     id: 'repos.fromUrl',
@@ -223,7 +342,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Add a GitHub source by owner/repo and optional ref (P-215).',
     request: z.object({ ownerRepo: z.string().min(1), ref: z.string().min(1).optional() }),
     response: sourceRecordSchema,
-    placeholderResponse: true,
   },
   {
     id: 'repos.local',
@@ -232,7 +350,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Add a local filesystem source (P-215).',
     request: z.object({ path: z.string().min(1) }),
     response: sourceRecordSchema,
-    placeholderResponse: true,
   },
   {
     id: 'repos.tree',
@@ -240,7 +357,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/repos/:id/tree',
     summary: 'One source tree: flat entries, or a page when `dir` is given (P-213/P-232).',
     response: treeResponseSchema,
-    placeholderResponse: true,
   },
   {
     id: 'deps.report',
@@ -248,7 +364,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/deps/report',
     summary: 'The dependency report and its conflicts (P-217). Shape owned by P-217.',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'deps.resolve',
@@ -257,15 +372,13 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Record one dependency resolution (P-217).',
     request: z.object({ pkg: z.string().min(1), resolution: z.string().min(1) }),
     response: z.unknown(),
-    placeholderResponse: true,
   },
   {
     id: 'jobs.list',
     method: 'GET',
     path: '/api/jobs',
-    summary: 'The job history, newest first (P-247). Answers [] until P-247 wires it.',
+    summary: 'The job history, newest first (P-247).',
     response: jobListResponseSchema,
-    placeholderResponse: true,
   },
   {
     id: 'jobs.detail',
@@ -273,7 +386,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/jobs/:jobId',
     summary: 'One job with its provenance/sandbox extras (P-247).',
     response: jobDetailSchema,
-    placeholderResponse: true,
   },
   {
     id: 'jobs.rerun',
@@ -282,7 +394,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Re-run a finished job with its saved sources (P-247).',
     request: z.object({ jobId: z.string().min(1) }),
     response: jobSummarySchema,
-    placeholderResponse: true,
   },
   {
     id: 'licenses.report',
@@ -290,7 +401,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/licenses/report',
     summary: 'The license report: rows, warnings, dual and unknown sets (P-220).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'licenses.decide',
@@ -299,25 +409,58 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Record a verdict for one unknown license (P-220).',
     request: z.object({ licenseId: z.string().min(1), verdict: z.enum(['allow', 'deny']) }),
     response: z.unknown(),
-    placeholderResponse: true,
   },
   {
     id: 'merge.run',
     method: 'POST',
     path: '/api/merge',
-    summary: 'Run the merge for the A/B selections and report the summary (P-192).',
+    summary: 'Start building a proposal. Follow it on the merge socket or `/api/merge/current`.',
     request: mergeRunRequestSchema,
-    response: mergeSummarySchema,
-    placeholderResponse: true,
+    response: mergeStateSchema,
+  },
+  {
+    id: 'merge.current',
+    method: 'GET',
+    path: '/api/merge/current',
+    summary: 'The active run: its phase, stages and activity.',
+    response: mergeStateSchema,
+  },
+  {
+    id: 'merge.proposedDiff',
+    method: 'GET',
+    path: '/api/merge/proposed-diff',
+    summary: 'What the run wrote and carried over, for review.',
+    response: proposedDiffSchema,
+  },
+  {
+    id: 'merge.file',
+    method: 'GET',
+    path: '/api/merge/file',
+    summary: 'The text of one proposed file, named by `path`.',
+    response: z.object({ path: z.string(), text: z.string().optional() }),
+  },
+  {
+    id: 'merge.revise',
+    method: 'POST',
+    path: '/api/merge/revise',
+    summary: 'Send feedback or drop files, then check the project again.',
+    request: mergeReviseRequestSchema,
+    response: mergeStateSchema,
+  },
+  {
+    id: 'merge.cancel',
+    method: 'POST',
+    path: '/api/merge/cancel',
+    summary: 'Stop the active run. Nothing is published.',
+    response: z.object({ cancelled: z.boolean() }),
   },
   {
     id: 'merge.approve',
     method: 'POST',
     path: '/api/merge/approve',
-    summary: 'Finalize the child repo C from an approved proposal (P-192/P-160).',
+    summary: 'Publish the reviewed proposal as child repo C.',
     request: mergeApproveRequestSchema,
     response: mergeSummarySchema,
-    placeholderResponse: true,
   },
   {
     id: 'merge.reject',
@@ -326,7 +469,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Abort the proposal and record the reason (P-187).',
     request: mergeRejectRequestSchema,
     response: z.unknown(),
-    placeholderResponse: true,
   },
   {
     id: 'provenance.report',
@@ -341,7 +483,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/provenance/map',
     summary: 'The provenance map keyed by path (P-227).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'provenance.credits',
@@ -349,7 +490,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/provenance/credits',
     summary: 'The generated credits document (P-222).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'provenance.sbom',
@@ -357,7 +497,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/provenance/sbom',
     summary: 'The SPDX SBOM (P-119/P-227).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'sandbox.capabilities',
@@ -365,7 +504,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/sandbox/capabilities',
     summary: 'What the sandbox can do on this machine (P-220).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'sandbox.result',
@@ -373,7 +511,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/sandbox/:jobId',
     summary: 'The sandbox result for one job (P-220).',
     response: jsonValueSchema,
-    placeholderResponse: true,
   },
   {
     id: 'session.export',
@@ -381,7 +518,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: '/api/session/export',
     summary: 'Export the whole session as one bundle (P-230).',
     response: sessionBundleSchema,
-    placeholderResponse: true,
   },
   {
     id: 'session.import',
@@ -390,13 +526,12 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Import a session bundle and report what was dropped (P-230).',
     request: sessionBundleSchema,
     response: sessionImportResponseSchema,
-    placeholderResponse: true,
   },
   {
     id: 'settings.get',
     method: 'GET',
     path: '/api/settings',
-    summary: 'The effective settings (P-225). Live route; null until P-225 wires it.',
+    summary: 'The effective settings (P-225).',
     response: z.union([settingsDataSchema, z.null()]),
   },
   {
@@ -406,7 +541,6 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: 'Patch settings through the P-229 funnel.',
     request: settingsPatchSchema,
     response: settingsDataSchema,
-    placeholderResponse: true,
   },
 ];
 

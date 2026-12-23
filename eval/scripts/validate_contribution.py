@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from validate_corpus import load_json, validate_instance  # noqa: E402
-from verify_shas import LsRemoteResolver, parse_owner_repo  # noqa: E402
+from verify_shas import LsRemoteResolver, is_sha, parse_owner_repo  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCHEMA = REPO_ROOT / "eval" / "corpus" / "schema.json"
@@ -64,7 +64,7 @@ TAXONOMY_CATEGORIES = (
     "semantic-wrong-but-builds",
 )
 
-SHA40 = re.compile(r"^[0-9a-f]{40}$")
+GITHUB_REPO = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/?", re.ASCII)
 
 
 def _corpus_facts(corpus: list[dict]) -> tuple[set[str], set[str], set[str], set[str]]:
@@ -107,7 +107,7 @@ def _sha_errors(candidate: dict) -> list[str]:
     errors: list[str] = []
     for side in ("a", "b"):
         sha = candidate.get(f"repo_{side}_sha")
-        if not isinstance(sha, str) or SHA40.match(sha) is None:
+        if not is_sha(sha):
             errors.append(f"repo_{side}_sha: {sha!r} is not a 40 char lowercase hex commit")
     return errors
 
@@ -151,10 +151,17 @@ def _network_errors(candidate: dict) -> list[str]:
     for side in ("a", "b"):
         url = candidate.get(f"repo_{side}_url")
         sha = candidate.get(f"repo_{side}_sha")
-        if not isinstance(url, str) or not isinstance(sha, str):
+        if not isinstance(url, str) or GITHUB_REPO.fullmatch(url) is None:
+            errors.append(f"repo_{side}_url: {url!r} is not a GitHub repository url")
             continue
-        owner_repo = parse_owner_repo(url)
-        if owner_repo == "":
+        if not isinstance(sha, str) or not is_sha(sha):
+            continue
+        try:
+            owner_repo = parse_owner_repo(url)
+        except ValueError:
+            errors.append(f"repo_{side}_url: {url!r} is missing an owner or repository name")
+            continue
+        if any(part in {".", ".."} for part in owner_repo.split("/")):
             errors.append(f"repo_{side}_url: {url!r} is not a GitHub repository url")
             continue
         state, detail = resolver.resolves(owner_repo, sha)

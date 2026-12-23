@@ -1,7 +1,7 @@
-// Web entry — mounted by Vite dev/preview (P-208 fleshes out routing/store).
-// The variable Inter face is imported HERE, not in CSS: the postcss pipeline
-// in styles.test.ts does not resolve package imports from stylesheets.
-import '@fontsource-variable/inter';
+// Web entry. The faces are imported here, not in CSS: the PostCSS pipeline in
+// styles.test.ts does not resolve package imports from stylesheets.
+import '@fontsource-variable/atkinson-hyperlegible-next';
+import '@fontsource-variable/atkinson-hyperlegible-mono';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.js';

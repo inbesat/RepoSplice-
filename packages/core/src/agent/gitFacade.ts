@@ -33,9 +33,8 @@
 // parser reads it with `JSON.parse`.
 //
 // Safety properties (spec steps 4–5):
-// - Every path is resolved with `resolveWithin` against the target root
-//   BEFORE any fs call (fast-fail, `CONFIG_ERROR`), so `../evil` or an
-//   absolute path never escapes the stage.
+// - Every file path passes lexical containment and a real filesystem check;
+//   descendant symlinks/junctions and `.git` metadata are refused.
 // - The P-082 binary skip is respected: a NUL-bearing payload is refused
 //   before it is written, and every write is verified with `isBinary`
 //   (git attr + extension + magic) afterwards, reverting the bytes and
@@ -56,9 +55,8 @@ import { resetTo, abortGitOp, type AbortKind } from '../git/rollback.js';
 import { isClean } from '../git/clean.js';
 import { isBinary } from '../git/binary.js';
 import { mergeRepos, type MergeOptions, type MergeResult } from '../git/merge.js';
-import { resolveWithin } from '../util/paths.js';
+import { resolveWithin, resolveFilesystemWithin } from '../util/paths.js';
 import { listFiles as utilListFiles } from '../util/glob.js';
-import { pathExists } from '../util/fs.js';
 import {
   readFile as fsReadFile,
   writeFile as fsWriteFile,
@@ -175,6 +173,13 @@ export function withinRepoRoot(repoPath: string, relPath: string): Result<string
   // Backslashes are legal Windows separators; normalize to forward slashes so
   // `resolveWithin` compares them as relative rather than absolute.
   const normalized = relPath.replace(/\\/g, '/');
+  if (normalized.split('/').some(part => /^\.git[ .]*(?::.*)?$/i.test(part))) {
+    return err({
+      code: 'CONFIG_ERROR',
+      field: 'path',
+      message: 'git metadata paths are not accessible through the facade',
+    });
+  }
   const resolved = resolveWithin(repoPath, normalized);
   if (resolved.isErr()) {
     return err({
@@ -184,6 +189,12 @@ export function withinRepoRoot(repoPath: string, relPath: string): Result<string
     });
   }
   return ok(resolved.value);
+}
+
+async function filesystemPath(root: string, path: string): Promise<Result<string, StitchError>> {
+  const lexical = withinRepoRoot(root, path);
+  if (lexical.isErr()) return err(lexical.error);
+  return resolveFilesystemWithin(root, lexical.value);
 }
 
 /**
@@ -225,26 +236,55 @@ async function gitRun(
   }
 }
 
-/** Read a text file, or `undefined` when it does not exist / cannot be read. */
-async function readTextOrUndefined(absPath: string): Promise<string | undefined> {
+/** Capture raw bytes; only an absent file counts as an empty prior state. */
+async function readBytesOrUndefined(
+  absPath: string
+): Promise<Result<Buffer | undefined, StitchError>> {
   try {
-    return await fsReadFile(absPath, 'utf8');
-  } catch {
-    return undefined;
+    return ok(await fsReadFile(absPath));
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return ok(undefined);
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return err({ code: 'INTERNAL', message: `snapshot("${absPath}") failed: ${detail}` });
   }
 }
 
-/** Restore a file to its prior bytes, or remove it when it is new. Best effort. */
-async function restoreOrRemove(absPath: string, prior: string | undefined): Promise<void> {
-  try {
-    if (prior === undefined) {
-      await fsUnlink(absPath);
-    } else {
-      await fsWriteFile(absPath, prior, 'utf8');
+/** Restore every affected file, reporting recovery failures without hiding the cause. */
+async function rollbackFiles(
+  root: string,
+  failure: StitchError,
+  files: readonly { path: string; prior: Buffer | undefined }[]
+): Promise<Result<never, StitchError>> {
+  const failures: string[] = [];
+  const realRoot = await resolveFilesystemWithin(root, '.');
+  for (const file of files) {
+    const checked = realRoot.isErr() ? realRoot : await filesystemPath(realRoot.value, file.path);
+    if (checked.isErr()) {
+      failures.push(`${file.path}: ${stitchErrorMessage(checked.error)}`);
+      continue;
     }
-  } catch {
-    // Best effort: the caller's typed error is what matters.
+    try {
+      if (file.prior === undefined) {
+        await fsUnlink(checked.value);
+      } else {
+        await fsWriteFile(checked.value, file.prior);
+      }
+    } catch (cause) {
+      if (file.prior === undefined && (cause as NodeJS.ErrnoException).code === 'ENOENT') {
+        continue;
+      }
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      failures.push(`${file.path}: ${detail}`);
+    }
   }
+  return err(
+    failures.length === 0
+      ? failure
+      : {
+          ...failure,
+          message: `${stitchErrorMessage(failure)}; rollback failed: ${failures.join('; ')}`,
+        }
+  );
 }
 
 /**
@@ -369,7 +409,7 @@ export class GitFacade implements GitFacadeContract {
     if (files.length === 0) return;
     const safe: string[] = [];
     for (const file of files) {
-      const resolved = withinRepoRoot(this.stage, file);
+      const resolved = await filesystemPath(this.stage, file);
       if (resolved.isErr()) continue; // never stage a path that escapes
       safe.push(file);
     }
@@ -406,7 +446,7 @@ export class GitFacade implements GitFacadeContract {
   async readFile(cwd: string, repo: 'A' | 'B', path: string): Promise<Result<string, StitchError>> {
     void cwd;
     const root = this.repoFor(repo);
-    const resolved = withinRepoRoot(root, path);
+    const resolved = await filesystemPath(root, path);
     if (resolved.isErr()) return err(resolved.error);
     try {
       const text = await fsReadFile(resolved.value, 'utf8');
@@ -432,7 +472,7 @@ export class GitFacade implements GitFacadeContract {
    * pair with `writeFile`, so both address the same tree.
    */
   async readStagedFile(path: string): Promise<Result<string, StitchError>> {
-    const resolved = withinRepoRoot(this.stage, path);
+    const resolved = await filesystemPath(this.stage, path);
     if (resolved.isErr()) return err(resolved.error);
     try {
       return ok(await fsReadFile(resolved.value, 'utf8'));
@@ -470,7 +510,7 @@ export class GitFacade implements GitFacadeContract {
     void cwd;
     void repo;
     const root = this.stage;
-    const resolved = withinRepoRoot(root, path);
+    const resolved = await filesystemPath(root, path);
     if (resolved.isErr()) return err(resolved.error);
     const target = resolved.value;
 
@@ -482,7 +522,9 @@ export class GitFacade implements GitFacadeContract {
       });
     }
 
-    const prior = await readTextOrUndefined(target);
+    const prior = await readBytesOrUndefined(target);
+    if (prior.isErr()) return err(prior.error);
+    const backups = [{ path: target, prior: prior.value }];
     try {
       const slashIdx = target.replace(/\\/g, '/').lastIndexOf('/');
       if (slashIdx > 0) {
@@ -491,31 +533,37 @@ export class GitFacade implements GitFacadeContract {
       await fsWriteFile(target, content, 'utf8');
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      return err({ code: 'INTERNAL', message: `writeFile("${path}") failed: ${detail}` });
+      return rollbackFiles(
+        root,
+        { code: 'INTERNAL', message: `writeFile("${path}") failed: ${detail}` },
+        backups
+      );
     }
 
     const rel = path.replace(/\\/g, '/');
     const verdict = await isBinary(root, rel);
     if (verdict.isErr()) {
-      await restoreOrRemove(target, prior);
-      return err(verdict.error);
+      return rollbackFiles(root, verdict.error, backups);
     }
     if (verdict.value.binary) {
-      await restoreOrRemove(target, prior);
-      return err({
-        code: 'CONFIG_ERROR',
-        field: 'path',
-        message: `writeFile("${path}") refused: P-082 classifies this path binary (${verdict.value.reason})`,
-      });
+      return rollbackFiles(
+        root,
+        {
+          code: 'CONFIG_ERROR',
+          field: 'path',
+          message: `writeFile("${path}") refused: P-082 classifies this path binary (${verdict.value.reason})`,
+        },
+        backups
+      );
     }
 
     const added = await gitRun(root, ['add', '--', rel]);
     if (added.code !== 0) {
-      await restoreOrRemove(target, prior);
-      return err({
-        code: 'GIT_ERROR',
-        message: `writeFile("${path}"): git add failed: ${added.stderr}`,
-      });
+      return rollbackFiles(
+        root,
+        { code: 'GIT_ERROR', message: `writeFile("${path}"): git add failed: ${added.stderr}` },
+        backups
+      );
     }
     return ok(undefined);
   }
@@ -534,20 +582,22 @@ export class GitFacade implements GitFacadeContract {
     void cwd;
     void repo;
     const root = this.stage;
-    const src = withinRepoRoot(root, from);
+    const src = await filesystemPath(root, from);
     if (src.isErr()) return err(src.error);
-    const dst = withinRepoRoot(root, to);
+    const dst = await filesystemPath(root, to);
     if (dst.isErr()) return err(dst.error);
 
-    const exists = await pathExists(root, from.replace(/\\/g, '/'));
-    if (exists.isErr()) return err(exists.error);
-    if (!exists.value) {
+    const sourcePrior = await readBytesOrUndefined(src.value);
+    if (sourcePrior.isErr()) return err(sourcePrior.error);
+    if (sourcePrior.value === undefined) {
       return err({
         code: 'FILE_NOT_FOUND',
         path: from,
         message: `move: source "${from}" does not exist in the stage`,
       });
     }
+    const targetPrior = await readBytesOrUndefined(dst.value);
+    if (targetPrior.isErr()) return err(targetPrior.error);
     try {
       const slashIdx = dst.value.replace(/\\/g, '/').lastIndexOf('/');
       if (slashIdx > 0) {
@@ -566,10 +616,17 @@ export class GitFacade implements GitFacadeContract {
       to.replace(/\\/g, '/'),
     ]);
     if (added.code !== 0) {
-      return err({
-        code: 'GIT_ERROR',
-        message: `move("${from}" to "${to}"): git add failed: ${added.stderr}`,
-      });
+      return rollbackFiles(
+        root,
+        {
+          code: 'GIT_ERROR',
+          message: `move("${from}" to "${to}"): git add failed: ${added.stderr}`,
+        },
+        [
+          { path: src.value, prior: sourcePrior.value },
+          { path: dst.value, prior: targetPrior.value },
+        ]
+      );
     }
     return ok(undefined);
   }
@@ -582,12 +639,12 @@ export class GitFacade implements GitFacadeContract {
     void cwd;
     void repo;
     const root = this.stage;
-    const resolved = withinRepoRoot(root, path);
+    const resolved = await filesystemPath(root, path);
     if (resolved.isErr()) return err(resolved.error);
 
-    const exists = await pathExists(root, path.replace(/\\/g, '/'));
-    if (exists.isErr()) return err(exists.error);
-    if (!exists.value) {
+    const prior = await readBytesOrUndefined(resolved.value);
+    if (prior.isErr()) return err(prior.error);
+    if (prior.value === undefined) {
       return err({
         code: 'FILE_NOT_FOUND',
         path,
@@ -602,10 +659,11 @@ export class GitFacade implements GitFacadeContract {
     }
     const added = await gitRun(root, ['add', '--', path.replace(/\\/g, '/')]);
     if (added.code !== 0) {
-      return err({
-        code: 'GIT_ERROR',
-        message: `deleteFile("${path}"): git add failed: ${added.stderr}`,
-      });
+      return rollbackFiles(
+        root,
+        { code: 'GIT_ERROR', message: `deleteFile("${path}"): git add failed: ${added.stderr}` },
+        [{ path: resolved.value, prior: prior.value }]
+      );
     }
     return ok(undefined);
   }

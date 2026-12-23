@@ -225,23 +225,24 @@ describe('P-178 cacheKey', () => {
 });
 
 describe('P-178 SandboxCache', () => {
-  it('hit skips install', async () => {
+  it('metadata hit does not skip installing dependencies in a fresh workspace', async () => {
     const dir = await makeWorkspace('hit', NODE_FILES);
     const cache = new SandboxCache({ db: makeAdapter(), now: () => FIXED_NOW });
     const recorded = await cache.put('node', dir, { imageTag: 'stitch-node:stitch-ephemeral-abc' });
     expect(recorded.isOk()).toBe(true);
 
+    const fresh = await makeWorkspace('hit-fresh', NODE_FILES);
     const { client, calls } = makeFakeClient();
-    const result = await installDeps('node', dir, { cache }, client);
+    const result = await installDeps('node', fresh, { cache }, client);
 
-    // The whole point: no container was created.
-    expect(calls.specs).toHaveLength(0);
+    // A tag alone cannot materialize node_modules in a second checkout.
+    expect(calls.specs).toHaveLength(1);
     expect(result.isOk()).toBe(true);
     if (result.isOk()) {
-      expect(result.value.cached).toBe(true);
-      expect(result.value.installed).toBe(false);
-      expect(result.value.command).toBe('(cached)');
-      expect(result.value.image).toBe('stitch-node:stitch-ephemeral-abc');
+      expect(result.value.cached).toBe(false);
+      expect(result.value.installed).toBe(true);
+      expect(result.value.command).toBe('bun install --frozen-lockfile');
+      expect(result.value.image).toBe('oven/bun:1.1');
       expect(result.value.cacheKey).toMatch(/^[0-9a-f]{64}$/);
     }
   });
@@ -271,15 +272,15 @@ describe('P-178 SandboxCache', () => {
       expect(entries.value[0]?.createdAt).toBe(FIXED_NOW);
     }
 
-    // …so the same content installs only once.
+    // Metadata is diagnostic only until dependencies can actually be restored.
     const second = await installDeps('node', dir, { cache }, client);
-    expect(calls.specs).toHaveLength(1);
-    expect(second.isOk() && second.value.cached).toBe(true);
+    expect(calls.specs).toHaveLength(2);
+    expect(second.isOk() && second.value.cached).toBe(false);
 
     // A lockfile change is a miss again — and records the replacement.
     await writeFile(join(dir, 'bun.lock'), 'lock-2\n', 'utf8');
     const third = await installDeps('node', dir, { cache }, client);
-    expect(calls.specs).toHaveLength(2);
+    expect(calls.specs).toHaveLength(3);
     expect(third.isOk() && third.value.cached).toBe(false);
     const after = await cache.entries();
     if (after.isOk()) expect(after.value).toHaveLength(2);

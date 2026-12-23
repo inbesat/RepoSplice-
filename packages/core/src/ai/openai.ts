@@ -101,7 +101,12 @@ export const DEFAULT_BASE_URLS: Readonly<Record<OpenAICompatibleProviderId, stri
  * is the right behavior for the OpenAI id with no override.
  */
 export function resolveBaseURL(provider: string, baseURL?: string): string | undefined {
-  if (baseURL !== undefined && baseURL.length > 0) return baseURL;
+  if (baseURL !== undefined && baseURL.length > 0) {
+    // Ollama prints its address without the path its OpenAI-compatible API lives under.
+    return provider === 'ollama' && /^https?:\/\/[^/]+\/?$/i.test(baseURL)
+      ? `${baseURL.replace(/\/$/, '')}/v1`
+      : baseURL;
+  }
   if (provider in DEFAULT_BASE_URLS) {
     return DEFAULT_BASE_URLS[provider as OpenAICompatibleProviderId];
   }
@@ -120,7 +125,8 @@ export function createOpenAICompatible(
   options: OpenAICompatibleOptions
 ): Result<OpenAICompatibleClient, StitchError> {
   const clientOptions: ClientOptions = {
-    apiKey: options.apiKey,
+    // The SDK refuses to start without a key, and Ollama has none. It ignores this one.
+    apiKey: options.provider === 'ollama' && !options.apiKey ? 'ollama' : options.apiKey,
     ...(options.defaultHeaders !== undefined ? { defaultHeaders: options.defaultHeaders } : {}),
   };
   const resolvedBase = resolveBaseURL(options.provider, options.baseURL);

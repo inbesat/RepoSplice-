@@ -6999,4 +6999,50 @@ Date: 2026-10-25. Phase: P-255. Owner: aradhy (the build and the e2e files) + in
 10. **PRE-EXISTING, not introduced here:** `packages/cli`'s own `tsc --noEmit` already failed at HEAD on core's ambient declarations (`*?raw` markdown imports, `picomatch`, `madge`) reached from CLI sources, which is why CI's `lint-and-typecheck` job runs only the ROOT `bun run typecheck`. A dedicated `packages/cli/e2e/tsconfig.json` was tried and DELETED: it reported the same core errors and nothing referenced it. `e2e/**` is therefore linted (`eslint .`) and executed (vitest), and is not tsc-checked; a CLI-package typecheck pass is still owed.
 11. **No public API, wire contract or dependency changed.** The CI `cli-e2e` job is additive (checkout + setup-bun + `bun install --frozen-lockfile` + `bun run --filter @repo-stitcher/cli test:e2e`, the harness building the binary itself); the workflow YAML was re-parsed after the edit (9 jobs) and root `bun run lint` / `bun run typecheck` are green.
 
+## ADR-180: Fence job writes with a token per SQLite claim
+
+Date: 2026-11-24. Phases: P-239 and P-240.
+
+Workers use an opaque token returned by `claim`, `pollReady`, or `resume` when they renew, checkpoint, finish, fail, or pause a running job. SQLite checks the token and expiry in the write statement. A claim by the same owner still generates a new token. An additive schema migration preserves existing jobs, and regular job reads keep the frozen `JobRecord` shape.
+
+Recovery pauses only expired claims and retries an interrupted `running` stage from `pending` while preserving earlier settled stages. Resume requires a complete checkpoint in pipeline order. The CLI records jobs and stage snapshots in its project SQLite database, renews its lease while active, and checks the lease before publishing output. `stitch serve` reads job history from the same database through the existing `/api/jobs` contract.
+
+The CLI's scratch repository is temporary. Automatic replay of a production merge after a crash requires durable stage inputs and remains open.
+
+## ADR-181: Accept progress envelopes without replay IDs
+
+Date: 2026-11-29. Phases: P-193, P-223, and P-256.
+
+contract-freeze: packages/web/src/lib/ws.ts
+
+The CLI hub emits envelopes with a topic, an ISO timestamp, and a payload. The web client also accepts messages with an ID. The client deduplicates only messages that have an ID, so successive progress events from the CLI hub remain visible. The merge view opens the shared connection when it subscribes. The outbound wire format and server envelopes stay compatible with existing clients.
+
+Verification covers messages with and without IDs and a Chromium merge against the live CLI hub.
+
+## ADR-182: Publish only after a person approves
+
+Date: 2026-12-23. Phases: P-192, P-216, P-218, P-252, and P-359.
+
+A merge stops at a proposal. The driver builds and tests the staged child, then waits for a decision from the dashboard or the terminal. Approval publishes exactly the files that were tested. Leaving a file out or asking for a change starts another build and test, so an approval that carries exclusions is refused with 409.
+
+The HTTP contract moves to 2.0.0. `POST /api/merge` and `POST /api/merge/revise` answer at once with the run state, and the `merge` WebSocket topic carries the rest. The server accepts requests and sockets only from its own origin and host.
+
+MCP merges use the CLI's job runner, so `packages/mcp` depends on `packages/cli`. This replaces the refusal in ADR-168. An MCP host has no reviewer, so an MCP merge publishes once its tests pass and refuses a feature request. The stdio transport writes one JSON message per line, as the protocol requires, and core logs go to stderr so they cannot enter that stream.
+
+## ADR-183: Rebuild the dashboard around one run
+
+Date: 2026-12-23. Phases: P-210 to P-236.
+
+The dashboard has five steps for one run, plus History and Settings. [DESIGN.md](../packages/web/DESIGN.md) holds the visual rules. The two Atkinson Hyperlegible font packages are new dependencies and are served locally.
+
+The end-to-end suite runs against a stand-in server with its own state and WebSocket. This updates ADR-118. Merges with the real server and Docker are checked by hand.
+
+`window.scrollTo` returns a promise in current Chrome. An effect that returned it crashed every page change, while jsdom and the pinned Chromium passed. The test setup now returns a promise too.
+
+## ADR-184: The licence check covers the two repositories
+
+Date: 2026-12-23. Phases: P-118 to P-128, and P-220.
+
+The merge reads the licence that each repository declares. It does not read the licences of npm dependencies, and the dashboard says so. A copyleft licence stops the run and cannot be approved. A person can allow or deny a licence only when RepoSplice does not recognise it.
+
 *End of DECISIONS.md. Append new ADRs as decisions are made. Format: `ADR-XXX: Title` with same sections.*

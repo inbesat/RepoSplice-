@@ -1,13 +1,4 @@
-// P-213 — the `/api/repos/:id/tree` client contract.
-//
-// NOTE: the endpoint does NOT exist yet — the CLI server (P-193) serves only
-// /health, /api/provenance|jobs|settings. The shape below is the contract the
-// server side must implement: core's P-103 `listFiles` produces the flattened
-// entries. Until then a live `stitch serve` 404s here — harmless (the error
-// surfaces inline in the tree), and the tests mock fetch.
-//
-// Plain async function that THROWS on non-ok (mirror of api/repos.ts — no
-// neverthrow on the web side; fetch rejection IS the error path).
+// P-213: client for /api/repos/:id/tree. Functions throw when the server refuses.
 
 import type { TreeEntry, TreePage } from '@repo-stitcher/shared';
 
@@ -26,9 +17,7 @@ export async function getTree(repoId: string, ref?: string): Promise<TreeEntry[]
   return body.entries ?? [];
 }
 
-// P-232 — one directory page. The endpoint does not exist yet either (same
-// client-contract situation); the server lane implements it from core's
-// P-103 `listFiles` with paging so huge dirs hydrate on demand.
+// P-232: one directory page, so a large folder loads only when it is opened.
 /** GET /api/repos/:id/tree?dir=&cursor= — the children of one directory. */
 export async function getTreePage(repoId: string, dir: string, cursor?: string): Promise<TreePage> {
   const params = new URLSearchParams({ dir });

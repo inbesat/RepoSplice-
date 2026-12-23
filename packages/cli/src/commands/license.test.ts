@@ -157,6 +157,7 @@ describe('P-196 stitch license', () => {
 
     expect(result.isOk()).toBe(true);
     expect(asked).toEqual(['mystery@0.0.1']);
+    expect(lines.some(line => line.includes('verdict:') && line.includes('allow'))).toBe(true);
     expect(readLicenseDecisions(store)).toEqual([
       { package: 'mystery', version: '0.0.1', decision: 'allow' },
     ]);

@@ -133,18 +133,30 @@ describe('P-250 idempotency', () => {
     if (refused.isErr()) expect(refused.error.code).toBe('CONFIG_ERROR');
 
     // A cacheable stage alongside it is stored normally.
-    const okPut = putCache(db, {
-      key: 'k2',
-      stage: 'licenses',
-      configHash: CONFIG_HASH,
-      inputs: {},
-      result: { verdict: 'allow' },
-    });
+    const okPut = putCache(
+      db,
+      {
+        key: 'k2',
+        stage: 'licenses',
+        configHash: CONFIG_HASH,
+        inputs: {},
+        result: { verdict: 'allow' },
+      },
+      { now: () => T1 }
+    );
     expect(okPut.isOk()).toBe(true);
 
     // LRU eviction keeps the most recent and reports what it dropped.
-    putCache(db, { key: 'old', stage: 'deps', configHash: CONFIG_HASH, inputs: {}, result: {} });
-    putCache(db, { key: 'new', stage: 'deps', configHash: CONFIG_HASH, inputs: {}, result: {} });
+    putCache(
+      db,
+      { key: 'old', stage: 'deps', configHash: CONFIG_HASH, inputs: {}, result: {} },
+      { now: () => T1 }
+    );
+    putCache(
+      db,
+      { key: 'new', stage: 'deps', configHash: CONFIG_HASH, inputs: {}, result: {} },
+      { now: () => T1 }
+    );
     getCache(db, 'new', undefined, { now: () => T2 });
     const evicted = evictLru(db, 1)._unsafeUnwrap();
     expect(evicted).toBeGreaterThanOrEqual(1);

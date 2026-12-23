@@ -167,10 +167,33 @@ describe('P-186 checksums', () => {
     expect(blank.isErr()).toBe(true);
     if (blank.isErr()) expect(blank.error.code).toBe('CONFIG_ERROR');
 
-    // An EMPTY manifest verifies trivially rather than failing.
+    // Removing entries without updating the manifest hash is tampering.
     const empty = await verifyChecksums(root, { ...built.value, entries: [] });
     expect(empty.isOk()).toBe(true);
-    if (empty.isOk()) expect(empty.value.valid).toBe(true);
+    if (empty.isOk()) expect(empty.value.valid).toBe(false);
+  });
+
+  it('detects added files and altered manifest entries', async () => {
+    const built = (await buildChecksumManifest(root))._unsafeUnwrap();
+    await writeFile(join(root, 'injected.ts'), 'unrecorded');
+    const added = (await verifyChecksums(root, built))._unsafeUnwrap();
+    expect(added.valid).toBe(false);
+    expect(added.mismatches).toContain('injected.ts');
+    await rm(join(root, 'injected.ts'));
+    const changed = {
+      ...built,
+      entries: built.entries.map(e => ({ ...e, sha256: '0'.repeat(64) })),
+    };
+    expect((await verifyChecksums(root, changed))._unsafeUnwrap().mismatches).toContain(
+      CHECKSUM_MANIFEST_FILENAME
+    );
+  });
+
+  it('verifies with the original custom ignore policy', async () => {
+    const built = (await buildChecksumManifest(root, { ignore: ['**/lib/**'] }))._unsafeUnwrap();
+    expect((await verifyChecksums(root, built))._unsafeUnwrap().valid).toBe(true);
+    await writeFile(join(root, 'lib', 'extra.ts'), 'ignored');
+    expect((await verifyChecksums(root, built))._unsafeUnwrap().valid).toBe(true);
   });
 
   it('detects tampered file', async () => {

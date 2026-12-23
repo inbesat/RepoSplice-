@@ -127,6 +127,11 @@ export function buildLicenseReportData(
   captures: { dual: DualDecision[]; gpl: GplWarning[]; unknown: UnknownLicense[] }
 ): LicenseReportData {
   const rows: LicenseReportRow[] = [];
+  // The evaluated report has already applied identity-scoped overrides and
+  // removed warnings from unselected OR branches; raw captures can be stale.
+  if (policyEval.declared.length > 0) {
+    captures = { ...captures, gpl: policyEval.gplWarnings, unknown: policyEval.unknown };
+  }
 
   // Build a map of package@version -> decision from policyEval.reasons
   // The policyEval.reasons contains prefixed reasons like "unknown-pending:", "matrix-deny:", etc.
@@ -145,11 +150,16 @@ export function buildLicenseReportData(
     version: string,
     lic: string
   ): { decision: 'allow' | 'review' | 'deny'; reason?: string } => {
+    const unknownEntry = captures.unknown.find(u => u.package === pkg && u.version === version);
     // Dual-license first: an OR expression is classified by its chosen branch,
     // not by the GPL signal in one of its branches.
-    const dualEntry = captures.dual.find(d => d.expression.includes(lic) || d.recommended === lic);
+    const dualEntry = captures.dual.find(d => d.expression === lic);
     if (dualEntry) {
-      if (!dualEntry.allCompliant) {
+      if (
+        !dualEntry.allCompliant &&
+        dualEntry.recommendedCompliant !== true &&
+        unknownEntry?.decision !== 'allow'
+      ) {
         return {
           decision: policyEval.verdict === 'deny' ? 'deny' : 'review',
           reason: `dual-${policyEval.verdict}: ${dualEntry.expression} -> recommended ${dualEntry.recommended}`,
@@ -164,7 +174,6 @@ export function buildLicenseReportData(
     }
 
     // Check if this package is in unknown list
-    const unknownEntry = captures.unknown.find(u => u.package === pkg && u.version === version);
     if (unknownEntry) {
       if (unknownEntry.decision === 'deny')
         return { decision: 'deny', reason: 'unknown-denied: human override' };

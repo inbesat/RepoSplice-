@@ -207,7 +207,7 @@ describe('P-172 runTests', () => {
     ]);
     // Network allowed by default, and no buildout mount unless asked for.
     await runTests('node', REPO, {}, client);
-    expect(calls.specs[1]?.networkDisabled).toBeUndefined();
+    expect(calls.specs[1]?.networkDisabled).toBe(true);
     expect(calls.specs[1]?.bindMounts).toHaveLength(1);
   });
 
@@ -267,5 +267,62 @@ describe('P-172 runTests', () => {
     }
     expect(calls.options[0]?.timeoutMs).toBe(99);
     expect(calls.specs[0]?.env).toEqual({ CI: '1' });
+  });
+});
+
+describe('node test summaries', () => {
+  const counts = (...lines: string[]) => {
+    const { passed, failed, skipped } = parseTestOutput('node', lines);
+    return [passed, failed, skipped];
+  };
+
+  it('adds up the suites a combined project runs one after the other', () => {
+    expect(
+      counts(
+        '(pass) 9 pass the bar',
+        ' 3 pass',
+        ' 0 fail',
+        '$ bun test',
+        ' 1 pass',
+        ' 2 skip',
+        ' 1 fail'
+      )
+    ).toEqual([4, 1, 2]);
+  });
+
+  it.each([
+    [
+      'Vitest',
+      [
+        '\u001b[2m Test Files \u001b[22m 2 passed (2)',
+        '      Tests  1 failed | 7 passed | 2 skipped (10)',
+      ],
+    ],
+    [
+      'Jest',
+      [
+        'Test Suites: 1 failed, 1 passed, 2 total',
+        'Tests:       1 failed, 2 skipped, 7 passed, 10 total',
+      ],
+    ],
+    ['node:test', ['# tests 10', '# pass 7', '# fail 1', '# skipped 2']],
+    ['Mocha', ['  7 passing (12ms)', '  2 pending', '  1 failing']],
+  ])('reads %s', (_name, lines) => {
+    expect(counts(...lines)).toEqual([7, 1, 2]);
+  });
+
+  it('reads a summary that the runner wrote to stderr, as bun does', async () => {
+    const client: TestClient = {
+      run: async () =>
+        ok({
+          exitCode: 0,
+          durationMs: 5,
+          stdout: ['bun test v1.1.45'],
+          stderr: [' 3 pass', ' 0 fail'],
+          timedOut: false,
+        }),
+    } as unknown as TestClient;
+    const result = await runTests('node', '/repo', {}, client);
+    expect(result._unsafeUnwrap().passed).toBe(3);
   });
 });

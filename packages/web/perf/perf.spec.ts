@@ -11,7 +11,7 @@ import { expect, test } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { INITIAL_JS_BUDGET_BYTES, measureInitialBundle } from '../scripts/budget.js';
-import { addLocalSource, installTourOptOut } from '../e2e/helpers.js';
+import { addBothSources } from '../e2e/helpers.js';
 
 const DIST_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
@@ -38,8 +38,11 @@ async function installBigTreeApi(page: import('@playwright/test').Page): Promise
       const { pathname } = new URL(route.request().url());
       const body = (() => {
         if (pathname === '/api/repos/sources') return { sources: [] };
-        if (pathname === '/api/repos/local')
-          return { id: 'r1', kind: 'local', path: '/tmp/rA', status: 'ready' };
+        if (pathname === '/api/repos/local') {
+          const { path } = route.request().postDataJSON() as { path: string };
+          return { id: path, kind: 'local', path, status: 'ready' };
+        }
+        if (pathname === '/api/merge/current') return { phase: 'idle', stages: {}, activity: [] };
         if (pathname.endsWith('/tree')) return BIG_TREE;
         if (pathname === '/api/deps/report') return { conflicts: [], resolved: [] };
         if (pathname === '/api/licenses/report') return { entries: [], decisions: {} };
@@ -85,6 +88,8 @@ test('shell lcp', async ({ page }) => {
   });
   await page.goto('/');
   await page.waitForLoadState('networkidle');
+  // The browser reports a paint after it happens, which can be later than an idle network.
+  await page.waitForFunction(() => (window as unknown as { __lcp: number }).__lcp > 0);
   const lcp = await page.evaluate(() => (window as unknown as { __lcp: number }).__lcp);
   console.log(`shell LCP: ${lcp.toFixed(0)} ms (budget ${LCP_BUDGET_MS} ms)`);
   expect(lcp).toBeGreaterThan(0);
@@ -92,7 +97,6 @@ test('shell lcp', async ({ page }) => {
 });
 
 test('tree scroll smooth', async ({ page }) => {
-  await installTourOptOut(page);
   await installBigTreeApi(page);
   await page.addInitScript(() => {
     const scope = window as unknown as { __frames: number[] };
@@ -107,14 +111,11 @@ test('tree scroll smooth', async ({ page }) => {
   });
 
   await page.goto('/sources');
-  // Both slots are needed before the flow advances to Select (P-212 gate).
-  await addLocalSource(page, 'A', 'a');
-  await addLocalSource(page, 'B', 'b');
-  await page.waitForURL('**/select');
+  await addBothSources(page);
 
   // Both slots are filled, so Select shows a tree per slot — scope to the
   // first one for the scroll measurement.
-  const tree = page.getByRole('tree', { name: 'File tree' }).first();
+  const tree = page.getByRole('tree').first();
   await tree.waitFor();
   await page.waitForTimeout(500);
 

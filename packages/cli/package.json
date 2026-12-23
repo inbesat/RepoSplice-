@@ -14,6 +14,10 @@
     ".": {
       "types": "./src/index.ts",
       "import": "./src/index.ts"
+    },
+    "./merge-jobs": {
+      "types": "./src/commands/merge-jobs.ts",
+      "import": "./src/commands/merge-jobs.ts"
     }
   },
   "files": [
@@ -34,6 +38,7 @@
   "dependencies": {
     "@inkjs/ui": "2.0.0",
     "@repo-stitcher/core": "workspace:*",
+    "@repo-stitcher/shared": "workspace:*",
     "commander": "15.0.0",
     "configstore": "8.0.0",
     "elysia": "1.4.30",

@@ -84,6 +84,15 @@ describe('P-027 createOpenAICompatible: error path', () => {
   });
 });
 
+describe('P-027 createOpenAICompatible: a provider without keys', () => {
+  it('starts an Ollama client although there is no key', () => {
+    vi.stubEnv('OPENAI_API_KEY', undefined);
+    const built = createOpenAICompatible({ provider: 'ollama', apiKey: '', model: 'llama3' });
+    vi.unstubAllEnvs();
+    expect(built.isOk()).toBe(true);
+  });
+});
+
 describe('P-027 resolveBaseURL', () => {
   it('returns the explicit baseURL when set', () => {
     expect(resolveBaseURL('openai', 'https://proxy/v1')).toBe('https://proxy/v1');
@@ -96,6 +105,12 @@ describe('P-027 resolveBaseURL', () => {
   it('falls back to the per-provider default for known providers with no override', () => {
     expect(resolveBaseURL('openrouter')).toBe(DEFAULT_BASE_URLS.openrouter);
     expect(resolveBaseURL('ollama')).toBe(DEFAULT_BASE_URLS.ollama);
+  });
+
+  it('adds the API path to an Ollama address that has none', () => {
+    expect(resolveBaseURL('ollama', 'http://localhost:11434')).toBe('http://localhost:11434/v1');
+    expect(resolveBaseURL('ollama', 'http://gpu:11434/')).toBe('http://gpu:11434/v1');
+    expect(resolveBaseURL('ollama', 'http://gpu/proxy/v1')).toBe('http://gpu/proxy/v1');
   });
 
   it('returns undefined for unknown providers with no override (SDK default applies)', () => {
@@ -117,7 +132,7 @@ describe('P-027 request shape: fetch injection smoke test', () => {
   });
 
   it('hits the resolved baseURL+path with the chosen model + bearer auth', async () => {
-    const stubFetch: typeof fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const stubFetch: typeof fetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       captured = { url: String(input), init: init ?? {} };
       const body = JSON.stringify({
         id: 'chatcmpl-test',

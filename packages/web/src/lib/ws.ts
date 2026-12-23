@@ -188,14 +188,14 @@ export class WsClient {
       clearTimeout(this.heartbeatWaitTimer);
       this.heartbeatWaitTimer = null;
     }
-    let env: WsEnvelope;
+    let env: Partial<WsEnvelope> | null;
     try {
-      env = JSON.parse(raw) as WsEnvelope;
+      env = JSON.parse(raw) as Partial<WsEnvelope> | null;
     } catch {
       return; // malformed frame — drop
     }
-    if (env.topic === '__pong') return;
-    if (this.wasSeen(env.id)) return;
+    if (typeof env?.topic !== 'string' || env.topic === '__pong') return;
+    if (typeof env.id === 'string' && this.wasSeen(env.id)) return;
     const set = this.topicListeners.get(env.topic);
     if (set === undefined) return;
     for (const cb of [...set]) cb(env.payload);

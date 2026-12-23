@@ -1,90 +1,111 @@
-// P-224 — one history row: status icon, kind, timestamp, duration,
-// expand-to-detail, and a re-run button.
+// P-224: how a saved run is described, and the control that starts it again.
 
 import { useState } from 'react';
-import type { ReactNode } from 'react';
-import { Check, ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
-import type { JobStatus, JobSummary } from '../api/jobs.js';
+import type { JSX } from 'react';
+import { Link, useNavigate } from 'react-router';
+import { CircleCheck, CircleSlash, CircleX, LoaderCircle, Unplug } from 'lucide-react';
+import { rerunJob, type JobStatus, type JobSummary } from '../api/jobs.js';
+import { lastPart } from '../api/repos.js';
+import { messageOf } from '../hooks/useRemote.js';
+import { formatDuration } from './kit.js';
 
-const STATUS_ICON: Record<JobStatus, ReactNode> = {
-  running: <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none text-primary" />,
-  succeeded: <Check className="h-4 w-4 text-success" />,
-  failed: <X className="h-4 w-4 text-danger" />,
-};
+const STATUS = {
+  running: { label: 'Not finished', Icon: LoaderCircle, tone: 'text-text' },
+  succeeded: { label: 'Succeeded', Icon: CircleCheck, tone: 'text-success' },
+  failed: { label: 'Failed', Icon: CircleX, tone: 'text-danger' },
+  cancelled: { label: 'Cancelled', Icon: CircleSlash, tone: 'text-muted' },
+  interrupted: { label: 'Interrupted', Icon: Unplug, tone: 'text-warning' },
+} as const satisfies Record<JobStatus, unknown>;
 
-/** Compact human duration (ms → '900 ms' / '3.2s' / '1m 30s'). */
-export function fmtDuration(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${Math.round(s - m * 60)}s`;
+export const STATUSES = Object.keys(STATUS) as readonly JobStatus[];
+
+export function statusLabel(status: JobStatus): string {
+  return STATUS[status].label;
 }
 
-export interface JobRowProps {
-  job: JobSummary;
-  /** A re-run POST is in flight for this row. */
-  rerunning: boolean;
-  onRerun: (job: JobSummary) => void;
-}
-
-export function JobRow({ job, rerunning, onRerun }: JobRowProps) {
-  const [expanded, setExpanded] = useState(false);
+export function JobStatusText({ status }: { readonly status: JobStatus }): JSX.Element {
+  const { label, Icon, tone } = STATUS[status];
   return (
-    <div data-testid={`job-${job.id}`} className="border-b border-border py-2">
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          aria-label={`toggle ${job.id}`}
-          onClick={() => setExpanded(e => !e)}
-          className="flex items-center text-muted"
-        >
-          {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-        </button>
-        {STATUS_ICON[job.status]}
-        <span className="text-body text-text">
-          {job.kind} · <span data-testid={`job-id-${job.id}`}>{job.id}</span>
-        </span>
-        <span data-status={job.status} className="text-caption text-muted">
-          {job.status}
-        </span>
-        <span className="text-caption text-muted">{new Date(job.started).toLocaleString()}</span>
-        <span className="ml-auto text-caption text-muted">
-          {job.durationMs !== undefined
-            ? fmtDuration(job.durationMs)
-            : job.status === 'running'
-              ? 'running…'
-              : '—'}
-        </span>
-        <button
-          type="button"
-          aria-label={`rerun ${job.id}`}
-          disabled={rerunning}
-          onClick={() => onRerun(job)}
-          className="text-caption text-primary underline disabled:opacity-50"
-        >
-          Re-run
-        </button>
-      </div>
-      {expanded ? (
-        <div data-testid={`detail-${job.id}`} className="mt-2 pl-10">
-          <p className="text-body text-text">{job.result ?? 'No result summary yet.'}</p>
-          {job.result !== undefined ? (
-            <p className="mt-1 flex gap-3 text-caption">
-              <a href="/results" className="text-primary underline">
-                Sandbox result
-              </a>
-              <a href="/results" className="text-primary underline">
-                CREDITS
-              </a>
-              <a href="/review" className="text-primary underline">
-                Proposed diff
-              </a>
-            </p>
-          ) : null}
-        </div>
-      ) : null}
+    <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${tone}`}>
+      <Icon size={16} aria-hidden="true" />
+      {label}
+    </span>
+  );
+}
+
+export function jobTitle(job: JobSummary): string {
+  if (job.prompt !== undefined) return job.prompt;
+  return job.kind === 'verify'
+    ? 'Checked an existing repository'
+    : 'Combined the files as they are';
+}
+
+export function formatStarted(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/** Starts the same run again and moves to it. The server refuses while a run is open. */
+export function RerunButton({ job }: { readonly job: JobSummary }): JSX.Element | null {
+  const navigate = useNavigate();
+  const [starting, setStarting] = useState(false);
+  const [failure, setFailure] = useState('');
+  if (job.kind !== 'merge' || job.status === 'running') return null;
+  const rerun = async (): Promise<void> => {
+    setStarting(true);
+    setFailure('');
+    try {
+      await rerunJob(job.id);
+      void navigate('/stitch');
+    } catch (cause) {
+      setFailure(messageOf(cause));
+      setStarting(false);
+    }
+  };
+  return (
+    <div className="max-w-xs">
+      <button
+        type="button"
+        className="btn whitespace-nowrap"
+        disabled={starting}
+        aria-label={`Run again: ${jobTitle(job)}, ${formatStarted(job.started)}`}
+        onClick={() => void rerun()}
+      >
+        {starting ? 'Starting…' : 'Run again'}
+      </button>
+      {failure !== '' && (
+        <p role="alert" className="text-danger mt-1">
+          {failure}
+        </p>
+      )}
     </div>
+  );
+}
+
+export function JobRow({ job }: { readonly job: JobSummary }): JSX.Element {
+  return (
+    <tr data-testid={`job-${job.id}`} data-status={job.status}>
+      <td>
+        <JobStatusText status={job.status} />
+      </td>
+      <td className="min-w-52">
+        <Link to={`/history/${encodeURIComponent(job.id)}`} className="link line-clamp-2">
+          {jobTitle(job)}
+        </Link>
+        {job.sources !== undefined && (
+          <span className="hint block" title={job.sources.join(' + ')}>
+            {job.sources.map(lastPart).join(' + ')}
+          </span>
+        )}
+      </td>
+      <td className="whitespace-nowrap">
+        <time dateTime={job.started}>{formatStarted(job.started)}</time>
+      </td>
+      <td className="whitespace-nowrap">
+        {job.durationMs === undefined ? '' : formatDuration(job.durationMs)}
+      </td>
+      <td>
+        <RerunButton job={job} />
+      </td>
+    </tr>
   );
 }

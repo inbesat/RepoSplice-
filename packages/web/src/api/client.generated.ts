@@ -14,8 +14,11 @@
 import type {
   MergeApproveRequest,
   MergeRejectRequest,
+  MergeReviseRequest,
   MergeRunRequest,
+  MergeState,
   MergeSummary,
+  ProposedDiff,
   SessionBundle,
   SettingsData,
   SettingsPatch,
@@ -25,7 +28,7 @@ import type {
 } from '@repo-stitcher/shared';
 
 // --- contract-version marker (asserted equal to the core constant) ---------
-export const GENERATED_CLIENT_CONTRACT_VERSION = '1.0.0';
+export const GENERATED_CLIENT_CONTRACT_VERSION = '2.0.0';
 
 // --- types -----------------------------------------------------------------
 // The wire shapes come from `@repo-stitcher/shared` (P-315), the package the
@@ -44,7 +47,7 @@ export type SettingsPatchWire = SettingsPatch;
 
 /** Job shapes are web-local today (packages/web/src/api/jobs.ts) — kept identical. */
 export type JobKindWire = 'merge' | 'verify';
-export type JobStatusWire = 'running' | 'succeeded' | 'failed';
+export type JobStatusWire = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 export interface JobSummaryWire {
   id: string;
   kind: JobKindWire;
@@ -53,6 +56,8 @@ export interface JobSummaryWire {
   finished?: string;
   durationMs?: number;
   result?: string;
+  prompt?: string;
+  sources?: string[];
 }
 export interface JobDetailWire {
   summary: JobSummaryWire;
@@ -88,6 +93,11 @@ export const GENERATED_CLIENT_ROUTES: readonly GeneratedRoute[] = [
   { id: 'licenses.report', method: 'GET', path: '/api/licenses/report' },
   { id: 'licenses.decide', method: 'POST', path: '/api/licenses/decide' },
   { id: 'merge.run', method: 'POST', path: '/api/merge' },
+  { id: 'merge.current', method: 'GET', path: '/api/merge/current' },
+  { id: 'merge.proposedDiff', method: 'GET', path: '/api/merge/proposed-diff' },
+  { id: 'merge.file', method: 'GET', path: '/api/merge/file' },
+  { id: 'merge.revise', method: 'POST', path: '/api/merge/revise' },
+  { id: 'merge.cancel', method: 'POST', path: '/api/merge/cancel' },
   { id: 'merge.approve', method: 'POST', path: '/api/merge/approve' },
   { id: 'merge.reject', method: 'POST', path: '/api/merge/reject' },
   { id: 'provenance.report', method: 'GET', path: '/api/provenance' },
@@ -230,14 +240,31 @@ export function decideUnknown(licenseId: string, verdict: 'allow' | 'deny'): Pro
 }
 
 // --- merge (P-192/P-160) ---------------------------------------------------
-export function runMerge(input: {
-  selectionA: readonly string[];
-  selectionB: readonly string[];
-}): Promise<MergeSummaryWire> {
-  return requestJson<MergeSummaryWire>('POST', '/api/merge', {
-    selectionA: input.selectionA,
-    selectionB: input.selectionB,
-  } satisfies MergeRunRequestWire);
+export function runMerge(input: MergeRunRequestWire): Promise<MergeState> {
+  return requestJson<MergeState>('POST', '/api/merge', input);
+}
+
+export function getMergeState(): Promise<MergeState> {
+  return requestJson<MergeState>('GET', '/api/merge/current');
+}
+
+export function getProposedDiff(): Promise<ProposedDiff> {
+  return requestJson<ProposedDiff>('GET', '/api/merge/proposed-diff');
+}
+
+export function getProposedFile(path: string): Promise<{ path: string; text?: string }> {
+  return requestJson<{ path: string; text?: string }>(
+    'GET',
+    `/api/merge/file?${new URLSearchParams({ path }).toString()}`
+  );
+}
+
+export function reviseMerge(input: MergeReviseRequest): Promise<MergeState> {
+  return requestJson<MergeState>('POST', '/api/merge/revise', input);
+}
+
+export function cancelMerge(): Promise<{ cancelled: boolean }> {
+  return requestJson<{ cancelled: boolean }>('POST', '/api/merge/cancel');
 }
 
 export function approveMerge(input: {
@@ -285,8 +312,13 @@ export function exportSession(): Promise<SessionBundleWire> {
   return requestJson<SessionBundleWire>('GET', '/api/session/export');
 }
 
-export function importSession(bundle: SessionBundleWire): Promise<{ warnings: string[] }> {
-  return requestJson<{ warnings: string[] }>('POST', '/api/session/import', bundle);
+export interface SessionImportWire {
+  warnings: string[];
+  sources: { A: SourceRecordWire[]; B: SourceRecordWire[] };
+}
+
+export function importSession(bundle: SessionBundleWire): Promise<SessionImportWire> {
+  return requestJson<SessionImportWire>('POST', '/api/session/import', bundle);
 }
 
 // --- settings (P-225/P-229/P-234) ------------------------------------------

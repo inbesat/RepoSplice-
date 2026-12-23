@@ -47,7 +47,7 @@ it('exports bundle', async () => {
 it('imports valid', async () => {
   mockFetch.mockResolvedValue(OK({ warnings: [] }));
   const result = await importSession(BUNDLE);
-  expect(result).toEqual({ warnings: [] });
+  expect(result).toEqual({ warnings: [], sources: { A: [], B: [] } });
   const call = mockFetch.mock.calls[0] as unknown as [string, RequestInit];
   expect(call[0]).toBe('/api/session/import');
   expect(call[1].method).toBe('POST');

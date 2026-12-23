@@ -65,9 +65,9 @@ export const REGISTRY_PRIMARY_TOOLS = [
 
 /** Install commands measured in the P-363 host compatibility pass. */
 export const REGISTRY_STDIO_INSTALL =
-  'claude mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server';
+  'claude mcp add repo-stitcher -- bun packages/mcp/src/index.ts';
 export const REGISTRY_HTTP_INSTALL =
-  'opencode mcp add repo-stitcher -- bun run --filter @repo-stitcher/mcp server --http';
+  'opencode mcp add repo-stitcher -- bun packages/mcp/src/index.ts --http';
 
 /**
  * Why the entry cannot be submitted from this checkout yet. A host reading the

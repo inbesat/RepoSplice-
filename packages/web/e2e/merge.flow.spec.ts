@@ -1,51 +1,69 @@
-// P-233 — the merge flow end to end: sources -> selection -> run ->
-// review -> approve -> results, plus the reject path (P-218).
+// P-233: a whole merge, from choosing repositories to the new one, and the ways out.
 
 import { expect, test, type Page } from '@playwright/test';
 import {
-  addLocalSource,
+  addBothSources,
   installApiFixtures,
-  installTourOptOut,
   selectOneFilePerSlot,
+  type FakeServer,
 } from './helpers.js';
 
-/** Drive the app to the review step through the real UI. */
-async function seedToReview(page: Page): Promise<void> {
-  await installTourOptOut(page);
-  await installApiFixtures(page);
-  await page.goto('/sources');
-  await addLocalSource(page, 'A', 'a');
-  await addLocalSource(page, 'B', 'b');
-  await page.waitForURL('**/select');
+async function runToReview(page: Page): Promise<FakeServer> {
+  const server = await installApiFixtures(page);
+  await page.goto('/');
+  await addBothSources(page);
   await selectOneFilePerSlot(page);
-  await page.getByRole('button', { name: 'Continue to Merge' }).click();
-  await page.waitForURL('**/stitch');
-  await page.getByRole('button', { name: 'Run Merge' }).click();
-  await expect(page.getByLabel('merge summary')).toBeVisible();
-  await page.getByRole('link', { name: 'Review' }).click();
+  await page.getByRole('link', { name: 'Continue to Run' }).click();
+  await page.getByLabel('What should the combined project do?').fill('Use beta in alpha');
+  await page.getByRole('button', { name: 'Run the merge' }).click();
+  await expect(page.getByRole('heading', { name: 'Running the merge' })).toBeVisible();
   await page.waitForURL('**/review');
-  await page.getByRole('button', { name: 'Reject merge' }).waitFor();
+  await expect(page.getByRole('heading', { name: 'Review the proposal' })).toBeVisible();
+  return server;
 }
 
-test('full merge to results', async ({ page }) => {
-  await seedToReview(page);
+test('run, review, create', async ({ page }) => {
+  const server = await runToReview(page);
+  expect(server.sent('/api/merge')).toEqual([
+    {
+      sourceA: 'local-a',
+      sourceB: 'local-b',
+      selectionA: ['src/alpha.ts'],
+      selectionB: ['src/beta.ts'],
+      prompt: 'Use beta in alpha',
+    },
+  ]);
+  await expect(page.getByText('export const alpha = 2;')).toBeVisible();
 
-  // The proposed diff is on the review step (P-217).
-  await expect(page.getByTestId('diff-src/index.ts')).toBeVisible();
-
-  // Two-step approval (P-218): arm, then confirm.
-  await page.getByRole('button', { name: 'Approve & Create C' }).click();
-  await page.getByRole('button', { name: 'Confirm & Create C' }).click();
-
+  await page.getByRole('button', { name: 'Create repository' }).click();
+  const question = page.getByRole('dialog', { name: 'Create this repository?' });
+  expect(server.sent('/api/merge/approve')).toHaveLength(0);
+  await question.getByRole('button', { name: 'Create repository' }).click();
   await page.waitForURL('**/results');
-  await expect(page.getByRole('heading', { name: 'Results' })).toBeVisible();
+  await expect(page.getByTestId('output-path')).toHaveText('/project/out/new-repo');
 });
 
-test('reject flow', async ({ page }) => {
-  await seedToReview(page);
+test('leave a file out: it must be tested again before it can be created', async ({ page }) => {
+  const server = await runToReview(page);
+  await page.getByRole('checkbox', { name: /repo-a\/src\/index\.ts/ }).click();
+  await expect(page.getByRole('button', { name: 'Create repository' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Update without 1 file' }).click();
+  await page.getByRole('button', { name: 'Update and test again' }).click();
+  await expect(page.getByRole('heading', { name: 'Changing the proposal' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create repository' })).toBeEnabled();
+  expect(server.sent('/api/merge/revise')).toEqual([{ exclude: ['repo-a/src/index.ts'] }]);
+});
 
-  await page.getByLabel('Rejection reason').fill('The diff touches a generated file.');
-  await page.getByRole('button', { name: 'Reject merge' }).click();
-
-  await expect(page.getByRole('alert').filter({ hasText: 'Merge rejected' })).toBeVisible();
+test('discard: nothing is created and the request is kept', async ({ page }) => {
+  const server = await runToReview(page);
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.getByLabel(/Reason/).fill('Wrong direction');
+  await page.getByRole('button', { name: 'Discard proposal' }).click();
+  await expect(page.getByRole('heading', { name: 'Nothing is waiting for review' })).toBeVisible();
+  await page.getByRole('link', { name: 'Go to Run' }).click();
+  await expect(page.getByText(/Wrong direction/)).toBeVisible();
+  await expect(page.getByLabel('What should the combined project do?')).toHaveValue(
+    'Use beta in alpha'
+  );
+  expect(server.sent('/api/merge/reject')).toEqual([{ reason: 'Wrong direction' }]);
 });

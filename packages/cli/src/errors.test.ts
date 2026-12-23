@@ -69,7 +69,7 @@ describe('P-203 error messages + exit codes', () => {
     expect(text).toContain('✘ DEPENDENCY_CONFLICT');
     expect(text).toContain('two majors wanted');
     expect(text).toContain('↳'); // the P-163 hint line is present
-    expect(text).toContain('next: run `stitch deps --auto`');
+    expect(text).toContain('next: run `stitch deps --json`');
     // no stack unless asked
     expect(text).not.toContain('trace:');
     // plain in no-color environments is implied by the theme lane; here assert
@@ -123,7 +123,10 @@ describe('P-203 error messages + exit codes', () => {
 
   it('toHuman stays data-driven and falls back to null', () => {
     expect(toHuman({ code: 'DEPENDENCY_CONFLICT', packages: [], details: '' })).toBe(
-      'run `stitch deps --auto` to apply the resolver suggestions'
+      'run `stitch deps --json` to inspect all conflicting constraints'
+    );
+    expect(toHuman({ code: 'DEP_INSTALL_FAILED', message: '', exitCode: 1, stderr: '' })).toContain(
+      '`--trace`'
     );
     expect(toHuman({ code: 'SANDBOX_UNAVAILABLE', message: '' })).toContain('stitch doctor');
     expect(toHuman({ code: 'UNKNOWN_LICENSE', id: 'x' })).toBeNull();

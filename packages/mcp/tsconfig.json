@@ -1,10 +1,16 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": ".",
+    "rootDir": "..",
     "outDir": "dist",
     "lib": ["ES2022"]
   },
-  "include": ["src/**/*", "test/**/*", "test_server.ts", "publish.ts"],
+  "include": [
+    "src/**/*",
+    "test/**/*",
+    "test_server.ts",
+    "publish.ts",
+    "../core/src/types/**/*.d.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

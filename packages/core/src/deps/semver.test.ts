@@ -154,6 +154,109 @@ describe('P-019 semver: intersects (P-109 collision resolver)', () => {
 });
 
 describe('P-109 semver: resolveCollision', () => {
+  it('does not discard a shared prerelease pin through the library interval probe', () => {
+    const options = { includePrerelease: false };
+    const a = '>=1.2.0-beta <2 || >=3 <4';
+    const b = '1.2.0-beta';
+    for (const [left, right] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const result = resolveCollision(left, right, options)._unsafeUnwrap();
+      expect(result.kind).toBe('resolved');
+      if (result.kind !== 'resolved') return;
+      expect(satisfies('1.2.0-beta', result.range, options)._unsafeUnwrap()).toBe(true);
+      expect(satisfies('1.2.0', result.range, options)._unsafeUnwrap()).toBe(false);
+    }
+  });
+
+  it('preserves each operand prerelease admission when intersecting OR branches', () => {
+    const a = '>=1.2.0-beta <2 || >=3 <4';
+    const b = '>=1 <1.5 || >=2.5 <4';
+    const options = { includePrerelease: false };
+    for (const [left, right] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const result = resolveCollision(left, right, options)._unsafeUnwrap();
+      expect(result.kind).toBe('resolved');
+      if (result.kind !== 'resolved') return;
+      expect(result.basis).toBe('conjunction');
+      for (const version of [
+        '1.2.0-beta',
+        '1.2.0',
+        '1.4.9',
+        '1.5.0',
+        '2.6.0',
+        '3.0.0-beta',
+        '3.1.0',
+      ]) {
+        expect(satisfies(version, result.range, options)._unsafeUnwrap(), version).toBe(
+          satisfies(version, a, options)._unsafeUnwrap() &&
+            satisfies(version, b, options)._unsafeUnwrap()
+        );
+      }
+      expect(maxSatisfying(['1.2.0-beta'], result.range, options)._unsafeUnwrap()).toBeNull();
+    }
+  });
+
+  it('retains only prerelease cores admitted by both comparator sets', () => {
+    const options = { includePrerelease: false };
+    const a = '>=1.2.0-alpha <2.0.0-beta';
+    const b = '>=1.0.0-beta <1.5.0 || >=1.2.0-beta <3.0.0';
+    const result = resolveCollision(a, b, options)._unsafeUnwrap();
+    expect(result.kind).toBe('resolved');
+    if (result.kind !== 'resolved') return;
+    for (const version of [
+      '1.0.0-beta',
+      '1.2.0-alpha',
+      '1.2.0-beta',
+      '1.2.0-rc.1',
+      '1.2.0',
+      '1.9.0',
+      '2.0.0-alpha',
+      '2.0.0',
+    ]) {
+      expect(satisfies(version, result.range, options)._unsafeUnwrap(), version).toBe(
+        satisfies(version, a, options)._unsafeUnwrap() &&
+          satisfies(version, b, options)._unsafeUnwrap()
+      );
+    }
+  });
+
+  it('distributes conjunction over OR ranges without admitting either-only versions', () => {
+    const a = '^1 || ^3';
+    const b = '>=1.5 <2 || >=2.5 <4';
+    for (const [left, right] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const result = resolveCollision(left, right)._unsafeUnwrap();
+      expect(result.kind).toBe('resolved');
+      if (result.kind !== 'resolved') return;
+      expect(result.basis).toBe('conjunction');
+      for (const version of ['1.1.0', '1.5.0', '1.9.9', '2.6.0', '3.0.0', '3.9.9', '4.0.0']) {
+        expect(satisfies(version, result.range)._unsafeUnwrap(), version).toBe(
+          satisfies(version, a)._unsafeUnwrap() && satisfies(version, b)._unsafeUnwrap()
+        );
+      }
+      expect(maxSatisfying(['1.1.0', '2.6.0'], result.range)._unsafeUnwrap()).toBeNull();
+    }
+  });
+
+  it('intersects OR branches containing hyphen ranges', () => {
+    const a = '1.0.0 - 2.0.0 || 4.0.0 - 5.0.0';
+    const b = '>=1.5.0 <4.5.0';
+    const result = resolveCollision(a, b)._unsafeUnwrap();
+    expect(result.kind).toBe('resolved');
+    if (result.kind !== 'resolved') return;
+    for (const version of ['1.0.0', '1.5.0', '2.0.0', '3.0.0', '4.0.0', '4.5.0']) {
+      expect(satisfies(version, result.range)._unsafeUnwrap(), version).toBe(
+        satisfies(version, a)._unsafeUnwrap() && satisfies(version, b)._unsafeUnwrap()
+      );
+    }
+  });
+
   it('intersects compatible ranges', () => {
     // ^1.2.3 is the narrower range (B ⊆ A) — the spec's narrowest logic
     // returns it, matching the acceptance criterion exactly.

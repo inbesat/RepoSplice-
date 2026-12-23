@@ -23,7 +23,7 @@ const decisionByPkgVersion = new Map<string, 'allow' | 'deny'>();
 // Current unknown list for getPendingUnknown() without args (as per spec).
 let currentUnknown: UnknownLicense[] = [];
 
-function isFlaggedAsUnknown(declared: DeclaredLicense): boolean {
+export function isFlaggedAsUnknown(declared: DeclaredLicense): boolean {
   const raw = (declared.rawLicenses ?? declared.licenses).trim();
   const lic = declared.licenses.trim();
 

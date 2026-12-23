@@ -1,62 +1,61 @@
-// Collapsible, line-addressed log viewer for one sandbox log section (P-221).
-// Downloads the raw log locally via a Blob URL (the server does not expose a
-// raw-log endpoint yet — client contract recorded in ADR-106).
+// P-221: one command's output. Closed by default; the verdict above it is the summary.
+
 import { useEffect, useMemo, useState } from 'react';
+import type { JSX } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { plural } from './kit.js';
 
 export interface BuildLogProps {
-  name: string;
-  lines: readonly string[];
+  readonly name: string;
+  readonly lines: readonly string[];
 }
 
-// Level heuristic over free-form build/test output; P-209 tokens arrive as
-// Tailwind utilities (--color-danger/-warning/-text).
-function levelClass(line: string): string {
-  if (/error|✘|not ok/i.test(line)) return 'text-danger';
-  if (/warn/i.test(line)) return 'text-warning';
-  return 'text-text';
-}
+/** A long log is cut on screen only. The download has every line. */
+const MAX_LINES = 2_000;
 
-export function BuildLog({ name, lines }: BuildLogProps) {
+export function BuildLog({ name, lines }: BuildLogProps): JSX.Element {
   const [open, setOpen] = useState(false);
-  const blobUrl = useMemo(() => {
-    if (!open) return null;
-    return URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain' }));
-  }, [open, lines]);
+  const url = useMemo(
+    () =>
+      open ? URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain' })) : undefined,
+    [open, lines]
+  );
   useEffect(
     () => () => {
-      if (blobUrl !== null) URL.revokeObjectURL(blobUrl);
+      if (url !== undefined) URL.revokeObjectURL(url);
     },
-    [blobUrl]
+    [url]
   );
+  const hidden = Math.max(0, lines.length - MAX_LINES);
   return (
-    <div className="mt-2">
+    <div className="border-border border-t last:border-b">
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
-        className="text-body text-primary underline"
+        onClick={() => setOpen(value => !value)}
+        className="flex min-h-11 w-full items-center gap-2 text-start hover:underline"
       >
-        {open ? '▼' : '▶'} Log: {name} ({lines.length} lines)
+        {open ? (
+          <ChevronDown size={16} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={16} aria-hidden="true" />
+        )}
+        <span className="path">{name}</span>
+        <span className="text-muted text-caption">{plural(lines.length, 'line')}</span>
       </button>
       {open && (
-        <div>
-          <pre className="stitch-scroll max-h-64 min-h-32 overflow-auto bg-surface p-2 text-caption font-mono">
-            {lines.map((line, i) => (
-              <div key={i}>
-                <span className="text-muted">{i + 1}| </span>
-                <span className={levelClass(line)}>{line}</span>
-              </div>
-            ))}
-          </pre>
-          {blobUrl !== null && (
-            <a
-              href={blobUrl}
-              download={`${name}.log`}
-              className="text-caption text-primary underline"
-            >
-              Download raw log
-            </a>
+        <div className="pb-3">
+          {hidden > 0 && (
+            <p className="hint mb-2">
+              The first {hidden} lines are not shown here. The downloaded log has all of them.
+            </p>
           )}
+          <pre className="mono-block stitch-scroll" tabIndex={0} aria-label={`Log of ${name}`}>
+            {lines.slice(hidden).join('\n')}
+          </pre>
+          <a href={url} download={`${name}.log`} className="btn btn-quiet mt-1">
+            Download this log
+          </a>
         </div>
       )}
     </div>

@@ -146,7 +146,7 @@ describe('P-251 orchestration', () => {
     const queue = new JobQueue({ db, now: () => T1 });
     const enqueued = await queue.enqueue({ id: 'j1', kind: 'stitch', ctx: {} });
     expect(enqueued.isOk()).toBe(true);
-    await queue.claim('j1', 'w1');
+    const lease = (await queue.claim('j1', 'w1'))._unsafeUnwrap();
 
     const run = await runPipeline({ cfg: cfgFor('j1'), handlers: handlers(), now: () => T1 });
     expect(run.isOk()).toBe(true);
@@ -155,7 +155,7 @@ describe('P-251 orchestration', () => {
 
     const finalize = run.value.records.find(r => r.stage === 'finalize');
     expect(finalize?.status).toBe('passed');
-    await queue.finish('j1', { commitTarget: outDir });
+    await queue.finish('j1', { commitTarget: outDir }, lease?.leaseToken);
     expect((await queue.get('j1'))._unsafeUnwrap()?.status).toBe('succeeded');
 
     // The invariants: C plus the provenance artifacts actually exist on disk.

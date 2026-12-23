@@ -530,10 +530,13 @@ export async function runToolLoop(
       let turn: TurnOutcome;
       if (retryOpts) {
         const attempts: RetryInfo[] = [];
+        // `withRetry` answers with its own error, which has lost the provider's details.
+        let failure: ProviderError | undefined;
         const retried = await withRetry(
           async () => {
             const outcome = await attemptTurn();
             if (outcome.error) {
+              failure = outcome.error;
               // `withRetry` classifies on the thrown value via the caller's
               // `retryable` predicate. Re-throwing the original `ProviderError`
               // object keeps that classification exact; wrap it in a real Error
@@ -555,14 +558,12 @@ export async function runToolLoop(
           }
         );
         if (retried.isErr()) {
-          // Budget spent on this provider: the real failure is the last one.
-          const last = attempts[attempts.length - 1]?.error;
           turn = {
             text: '',
             toolCalls: [],
             finishReason: 'error',
             usage: { input: 0, output: 0, total: 0 },
-            error: asProviderError(last ?? retried.error, turnProvider.provider),
+            error: failure ?? asProviderError(retried.error, turnProvider.provider),
           };
           retryAttempts.push(...attempts);
         } else {
@@ -587,6 +588,15 @@ export async function runToolLoop(
         toolCallsThisTurn.push(...turnToolCalls);
         finishReason = turnFinish;
         usage = turnUsage;
+        if (cost !== undefined && usage.total > 0) {
+          const switchedModel =
+            turnProvider === provider
+              ? undefined
+              : (MODELS.find(m => m.id === turnProvider.id) ??
+                MODELS.find(m => m.id === turnProvider.model));
+          if (switchedModel) cost.add(usage, switchedModel);
+          else cost.add(usage);
+        }
         // P-162: the model's stated plan for this turn, published once per turn
         // rather than per chunk. The spec points at P-141's `buildPrompt`, but
         // that function does not exist — `ai/prompts.ts` exports `render` and
@@ -648,7 +658,6 @@ export async function runToolLoop(
       // budget is enforceable for every caller rather than only the ones who
       // opted into `LoopConfig.cost`.
       runTokens += usage.total;
-      if (cost !== undefined) cost.add(usage);
       // P-162: publish the running total, not just this turn, so a UI can show
       // spend as it happens rather than at the end. The tracked figure is the
       // priced one, so it is only published when a tracker exists.

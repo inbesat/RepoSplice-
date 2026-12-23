@@ -11,13 +11,6 @@
 
 import '@testing-library/jest-dom/vitest';
 
-// P-330 — the P-229 onboarding tour auto-queues on a first visit. It
-// mounts in an effect, so under load it can land between a render and an
-// assertion: the overlay then swallows a click (the SourcesPage flow) or
-// trips an axe rule (the sources scan). The marker keeps the tour out of
-// every other test file; Tour.test.tsx starts it explicitly.
-localStorage.setItem('stitch-tour-auto', '1');
-
 /** The shape of the matchMedia stub. */
 export interface MediaStub {
   matches: boolean;
@@ -97,9 +90,29 @@ if (typeof URL.revokeObjectURL !== 'function') {
   });
 }
 
-// jsdom logs "Not implemented: window.scrollTo" on every call.
+// jsdom logs "Not implemented: window.scrollTo" on every call. Current Chrome returns a
+// promise from it, so an effect that returns the result breaks on cleanup.
 Object.defineProperty(window, 'scrollTo', {
   configurable: true,
   writable: true,
-  value: () => undefined,
+  value: () => Promise.resolve(),
+});
+
+// jsdom has the element but not its methods. Closing fires `close` in a browser too.
+Object.defineProperties(HTMLDialogElement.prototype, {
+  showModal: {
+    configurable: true,
+    writable: true,
+    value(this: HTMLDialogElement) {
+      this.open = true;
+    },
+  },
+  close: {
+    configurable: true,
+    writable: true,
+    value(this: HTMLDialogElement) {
+      this.open = false;
+      this.dispatchEvent(new Event('close'));
+    },
+  },
 });
